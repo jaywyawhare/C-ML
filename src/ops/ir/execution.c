@@ -4979,6 +4979,221 @@ static bool conv_wide(const ConvJob* j) {
     return true;
 }
 
+#define WGRAD_TILE 4
+#define WGRAD_POINTS 36
+#define WGRAD_SETUP 12
+#define WGRAD_FLOATS ((size_t)1 << 21)
+
+typedef struct {
+    const ConvJob* conv;
+    float *x, *g, *u;
+    size_t group, planes, panels, tiles_w, row, rows, tiles;
+} WinoGradJob;
+
+/**
+ * Apply the F(4,3) input transform B^T along one axis to n lanes.
+ * @param d (const float* const*) - 6 inputs
+ * @param v (float* const*) - 6 outputs
+ * @param n (size_t)
+ * @return (void)
+ */
+static void wgrad_input_axis(const float* const* d, float* const* v, size_t n) {
+    CML_SIMD_LOOP
+    for (size_t l = 0; l < n; l++) {
+        float d0 = d[0][l], d1 = d[1][l], d2 = d[2][l], d3 = d[3][l], d4 = d[4][l], d5 = d[5][l];
+        float a = d4 - 4.0f * d2, b = d3 - 4.0f * d1, c = d4 - d2, e = 2.0f * (d3 - d1);
+        v[0][l] = 4.0f * (d0 - d2) + c;
+        v[1][l] = a + b;
+        v[2][l] = a - b;
+        v[3][l] = c + e;
+        v[4][l] = c - e;
+        v[5][l] = 4.0f * (d1 - d3) + (d5 - d3);
+    }
+}
+
+/**
+ * Apply A, the adjoint of the F(4,3) output transform, along one axis to SIMD_PANEL lanes.
+ * @param d (const float*) - 4 inputs, `from` floats apart
+ * @param from (size_t)
+ * @param v (float*) - 6 outputs, `to` floats apart
+ * @param to (size_t)
+ * @return (void)
+ */
+static inline void wgrad_output_axis(const float* restrict d, size_t from, float* restrict v,
+                                     size_t to) {
+    for (size_t l = 0; l < SIMD_PANEL; l++) {
+        float d0 = d[l], d1 = d[from + l], d2 = d[2 * from + l], d3 = d[3 * from + l];
+        float a = d0 + d2, b = d1 + d3, c = d0 + 4.0f * d2, e = 2.0f * d1 + 8.0f * d3;
+        v[l]          = d0;
+        v[to + l]     = a + b;
+        v[2 * to + l] = a - b;
+        v[3 * to + l] = c + e;
+        v[4 * to + l] = c - e;
+        v[5 * to + l] = d3;
+    }
+}
+
+/**
+ * Apply G^T, the adjoint of the F(4,3) weight transform, along one axis to SIMD_PANEL lanes.
+ * @param d (const float*) - 6 inputs, `from` floats apart
+ * @param from (size_t)
+ * @param v (float*) - 3 outputs, `to` floats apart
+ * @param to (size_t)
+ * @return (void)
+ */
+static inline void wgrad_weight_axis(const float* restrict d, size_t from, float* restrict v,
+                                     size_t to) {
+    for (size_t l = 0; l < SIMD_PANEL; l++) {
+        float a = d[from + l] + d[2 * from + l], b = d[2 * from + l] - d[from + l];
+        float c = d[3 * from + l] + d[4 * from + l], e = d[3 * from + l] - d[4 * from + l];
+        v[l]          = 0.25f * d[l] + (0.25f * c - a) * (1.0f / 6.0f);
+        v[to + l]     = (b + 0.5f * e) * (1.0f / 6.0f);
+        v[2 * to + l] = (c - a) * (1.0f / 6.0f) + d[5 * from + l];
+    }
+}
+
+/**
+ * Transform one row of 6x6 input patches of plane c into the points of tiles [at, at + tiles_w).
+ * @param w (const WinoGradJob*)
+ * @param c (size_t)
+ * @param row (size_t) - tile row, counted over the images
+ * @param at (size_t)
+ * @param tmp (float*) - scratch of 16 * (4 * tiles_w + 4) floats
+ * @return (void)
+ */
+static void wgrad_input_row(const WinoGradJob* w, size_t c, size_t row, size_t at, float* tmp) {
+    const ConvJob* j = w->conv;
+    size_t tiles_h = w->rows / j->ic, n = w->tiles_w, width = WGRAD_TILE * (n + 1);
+    const float* plane = j->src + ((c * j->groups + w->group) * j->ic + row / tiles_h) * j->in_size;
+    int H = j->in[1], W = j->in[2], left = j->p[2];
+    int top      = (int)(row % tiles_h) * WGRAD_TILE - j->p[1];
+    int x1       = W + left < (int)width ? W + left : (int)width;
+    float *lines = tmp, *mixed = tmp + 6 * width, *split = tmp + 12 * width;
+    const float* in[6];
+    float* out[6];
+    memset(lines, 0, 6 * width * sizeof(float));
+    for (int i = 0; i < 6; i++) {
+        if (top + i >= 0 && top + i < H && x1 > left)
+            memcpy(lines + (size_t)i * width + left, plane + (size_t)(top + i) * W,
+                   (size_t)(x1 - left) * sizeof(float));
+        in[i]  = lines + (size_t)i * width;
+        out[i] = mixed + (size_t)i * width;
+    }
+    wgrad_input_axis(in, out, width);
+    for (size_t i = 0; i < 6; i++) {
+        const float* m = mixed + i * width;
+        for (size_t t = 0; t <= n; t++)
+            for (size_t k = 0; k < WGRAD_TILE; k++)
+                split[k * (n + 1) + t] = m[t * WGRAD_TILE + k];
+        for (size_t k = 0; k < 6; k++) {
+            in[k]  = split + k % WGRAD_TILE * (n + 1) + k / WGRAD_TILE;
+            out[k] = w->x + ((i * 6 + k) * w->planes + c) * w->tiles + at;
+        }
+        wgrad_input_axis(in, out, n);
+    }
+}
+
+/**
+ * Transform one row of 4x4 output-gradient tiles of channel panel q into tiles [at, at + tiles_w).
+ * @param w (const WinoGradJob*)
+ * @param q (size_t)
+ * @param row (size_t) - tile row, counted over the images
+ * @param at (size_t)
+ * @return (void)
+ */
+static void wgrad_output_row(const WinoGradJob* w, size_t q, size_t row, size_t at) {
+    const ConvJob* j = w->conv;
+    size_t tiles_h = w->rows / j->ic, OW = (size_t)j->k[2], first = q * SIMD_PANEL;
+    size_t top = row % tiles_h * WGRAD_TILE, step = w->panels * w->tiles * SIMD_PANEL;
+    size_t lanes = j->oc - first < SIMD_PANEL ? j->oc - first : SIMD_PANEL;
+    size_t high  = (size_t)j->k[1] - top < WGRAD_TILE ? (size_t)j->k[1] - top : WGRAD_TILE;
+    const float* plane =
+        j->w + ((w->group * j->oc + first) * j->ic + row / tiles_h) * j->taps + top * OW;
+    for (size_t t = 0; t < w->tiles_w; t++) {
+        float d[WGRAD_TILE * WGRAD_TILE][SIMD_PANEL] = {{0}}, v[24][SIMD_PANEL];
+        size_t col                                   = t * WGRAD_TILE;
+        size_t wide = OW - col < WGRAD_TILE ? OW - col : WGRAD_TILE;
+        for (size_t l = 0; l < lanes; l++)
+            for (size_t i = 0; i < high; i++)
+                for (size_t k = 0; k < wide; k++)
+                    d[i * WGRAD_TILE + k][l] = plane[l * j->ic * j->taps + i * OW + col + k];
+        for (size_t k = 0; k < WGRAD_TILE; k++)
+            wgrad_output_axis(d[k], (size_t)WGRAD_TILE * SIMD_PANEL, v[k],
+                              (size_t)WGRAD_TILE * SIMD_PANEL);
+        float* out = w->g + (q * w->tiles + at + t) * SIMD_PANEL;
+        for (size_t i = 0; i < 6; i++)
+            wgrad_output_axis(v[i * WGRAD_TILE], SIMD_PANEL, out + i * 6 * step, step);
+    }
+}
+
+/**
+ * Transform channel panels [start, end) of the current block, inputs first, then gradients.
+ * @param data (void*) - WinoGradJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void wgrad_transform_task(void* data, size_t start, size_t end) {
+    const WinoGradJob* w = data;
+    size_t inputs = (w->planes + SIMD_PANEL - 1) / SIMD_PANEL, rows = w->tiles / w->tiles_w;
+    float* tmp = NULL;
+    if (start < inputs)
+        tmp = cml_malloc(16 * WGRAD_TILE * (w->tiles_w + 1) * sizeof(float));
+    for (size_t u = start; u < end; u++)
+        for (size_t r = 0; r < rows; r++) {
+            if (u >= inputs) {
+                wgrad_output_row(w, u - inputs, w->row + r, r * w->tiles_w);
+                continue;
+            }
+            for (size_t c = u * SIMD_PANEL; c < (u + 1) * SIMD_PANEL && c < w->planes; c++)
+                wgrad_input_row(w, c, w->row + r, r * w->tiles_w, tmp);
+        }
+    cml_free(tmp);
+}
+
+/**
+ * Add the current block to points and channel panels [start, end) of the transformed gradient.
+ * @param data (void*) - WinoGradJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void wgrad_multiply_task(void* data, size_t start, size_t end) {
+    const WinoGradJob* w = data;
+    for (size_t u = start; u < end; u++) {
+        const float* x = w->x + u / w->panels * w->planes * w->tiles;
+        for (size_t k = 0; k < w->tiles; k += CONV_DEPTH)
+            simd_panel_gemm_f32(x + k, w->tiles, 1, w->g + (u * w->tiles + k) * SIMD_PANEL,
+                                w->u + u * w->planes * SIMD_PANEL, SIMD_PANEL, w->planes,
+                                w->tiles - k < CONV_DEPTH ? w->tiles - k : CONV_DEPTH, SIMD_PANEL);
+    }
+}
+
+/**
+ * Turn the accumulated points of input planes [start, end) back into 3x3 weight gradients.
+ * @param data (void*) - WinoGradJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void wgrad_finish_task(void* data, size_t start, size_t end) {
+    const WinoGradJob* w = data;
+    const ConvJob* j     = w->conv;
+    size_t step          = w->panels * w->planes * SIMD_PANEL;
+    for (size_t c = start; c < end; c++)
+        for (size_t o = 0; o < j->oc; o += SIMD_PANEL) {
+            const float* u = w->u + (o * w->planes + c * SIMD_PANEL);
+            float v[18][SIMD_PANEL], y[9][SIMD_PANEL];
+            for (size_t k = 0; k < 6; k++)
+                wgrad_weight_axis(u + k * step, 6 * step, v[k], (size_t)6 * SIMD_PANEL);
+            for (size_t i = 0; i < 3; i++)
+                wgrad_weight_axis(v[i * 6], SIMD_PANEL, y[i * 3], SIMD_PANEL);
+            float* out = j->dst + ((c * j->groups + w->group) * j->oc + o) * 9;
+            simd_transpose_block_f32(y[0], SIMD_PANEL, out, 9, 9,
+                                     j->oc - o < SIMD_PANEL ? j->oc - o : SIMD_PANEL);
+        }
+}
+
 /**
  * Whether a convolution is 2-D with unit stride and dilation and `cells` are 3x3.
  * @param j (const ConvJob*)
@@ -4988,6 +5203,47 @@ static bool conv_wide(const ConvJob* j) {
 static bool conv_unit_3x3(const ConvJob* j, const int* cells) {
     return j->k[0] == 1 && j->in[0] == 1 && j->p[0] == 0 && cells[1] == 3 && cells[2] == 3 &&
            j->s[1] == 1 && j->s[2] == 1 && j->d[1] == 1 && j->d[2] == 1;
+}
+
+/**
+ * Weight gradient of a unit-stride 3x3 convolution through the adjoint of Winograd F(4,3).
+ * @param j (const ConvJob*) - inputs convolved by output gradients, one 3x3 output per pair
+ * @return (bool) - false if the shape does not suit it or out of memory
+ */
+static bool conv_wgrad_winograd(const ConvJob* j) {
+    if (j->bias || !conv_unit_3x3(j, j->pos) || j->p[1] < 0 || j->p[2] < 0 || j->batch < 8 ||
+        j->oc < 8)
+        return false;
+    WinoGradJob w  = {.conv    = j,
+                      .planes  = j->batch,
+                      .panels  = (j->oc + SIMD_PANEL - 1) / SIMD_PANEL,
+                      .tiles_w = ((size_t)j->k[2] + WGRAD_TILE - 1) / WGRAD_TILE,
+                      .rows    = j->ic * (((size_t)j->k[1] + WGRAD_TILE - 1) / WGRAD_TILE)};
+    size_t cells   = WGRAD_POINTS * w.panels * w.planes * SIMD_PANEL;
+    size_t per_row = WGRAD_POINTS * w.tiles_w * (w.planes + w.panels * SIMD_PANEL);
+    if (WGRAD_POINTS * (w.rows * w.tiles_w + WGRAD_SETUP) * 4 > j->ic * j->taps * 9 * 3)
+        return false;
+    size_t block = WGRAD_FLOATS / per_row;
+    block        = block < 1 ? 1 : block < w.rows ? block : w.rows;
+    float* mem   = cml_malloc((cells + block * per_row) * sizeof(float));
+    if (!mem)
+        return false;
+    w.u = mem;
+    w.x = mem + cells;
+    for (; w.group < j->groups; w.group++) {
+        memset(w.u, 0, cells * sizeof(float));
+        for (w.row = 0; w.row < w.rows; w.row += block) {
+            w.tiles      = (w.rows - w.row < block ? w.rows - w.row : block) * w.tiles_w;
+            w.g          = w.x + WGRAD_POINTS * w.planes * w.tiles;
+            size_t units = (w.planes + SIMD_PANEL - 1) / SIMD_PANEL + w.panels;
+            cpu_parallel(wgrad_transform_task, &w, units,
+                         WGRAD_POINTS * units * SIMD_PANEL * w.tiles);
+            cpu_parallel(wgrad_multiply_task, &w, WGRAD_POINTS * w.panels, cells * w.tiles);
+        }
+        cpu_parallel(wgrad_finish_task, &w, w.planes, cells);
+    }
+    cml_free(mem);
+    return true;
 }
 
 /**
@@ -5079,6 +5335,9 @@ static float* conv_flip(const ConvJob* j, ConvJob* plain) {
 static void conv_run(ConvJob* j, bool winograd) {
     size_t work = j->batch * j->groups * j->positions * j->taps * j->ic * j->oc;
     if (winograd && j->ic >= WINO_MIN_CHANNELS && conv_unit_3x3(j, j->k) && conv_winograd(j))
+        return;
+    if (j->taps > j->positions && cml_flag_was_set(CML_FLAG_WINO) && cml_flag(CML_FLAG_WINO) > 0 &&
+        conv_wgrad_winograd(j))
         return;
     if (j->taps > j->positions && conv_wide(j))
         return;
