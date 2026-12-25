@@ -160,6 +160,18 @@ static int rangeify_movement_strides(struct IRNode* node, int64_t* sstrides, int
     return movement_view_step(node, ics, 0, sstrides, offset);
 }
 
+int64_t cml_rangeify_run_start(struct IRNode* node) {
+    int64_t strides[RG_MAXDIM], start, run = 1;
+    if (!rangeify_movement_strides(node, strides, &start))
+        return -1;
+    for (int d = node->output_ndim - 1; d >= 0; d--) {
+        if (node->output_shape[d] != 1 && strides[d] != run)
+            return -1;
+        run *= node->output_shape[d];
+    }
+    return start;
+}
+
 /**
  * Copy in[offset + sum(coord * strides)] to consecutive elements of out, last axis fastest.
  * @param shape (const int*) extents, all positive

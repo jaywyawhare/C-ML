@@ -369,3 +369,51 @@ def test_equal_scalar_ops_do_not_alias():
     a, b = x * 2, x * 2
     a[0, 0] = 5.0
     np.testing.assert_array_equal(b.numpy(), np.full((2, 2), 2.0))
+
+
+def test_row_slices_share_until_written():
+    a = np.arange(256 * 32, dtype=np.float32).reshape(256, 32)
+    x = cml.Tensor(a)
+    s = x[64:192]
+    np.testing.assert_array_equal(s.numpy(), a[64:192])
+    assert not s._tensor.owns_data
+    nested = s[8:80].reshape(36, 64)
+    np.testing.assert_array_equal(nested.numpy(), a[72:144].reshape(36, 64))
+
+    x[100, 3] = -1.0
+    x.add_(cml.Tensor([1.0]))
+    s[0, 0] = -2.0
+    want = a[64:192].copy()
+    want[0, 0] = -2.0
+    np.testing.assert_array_equal(s.numpy(), want)
+    np.testing.assert_array_equal((s * 2.0).numpy(), want * 2)
+    np.testing.assert_array_equal(nested.numpy(), a[72:144].reshape(36, 64))
+    base = a.copy()
+    base[100, 3] = -1.0
+    np.testing.assert_array_equal(x.numpy(), base + 1)
+
+    kept = x[10:200]
+    kept.numpy()
+    del x
+    np.testing.assert_array_equal(kept.numpy(), (base + 1)[10:200])
+
+
+def test_fused_reader_sees_the_slice_not_the_written_base():
+    a = np.arange(200 * 24, dtype=np.float32).reshape(200, 24)
+    x = cml.Tensor(a)
+    s = x[:, 1:23]
+    s.numpy()
+    x[5, 5] = -1000.0
+    np.testing.assert_array_equal((s * s + 1.0).numpy(), a[:, 1:23] ** 2 + 1)
+
+
+@pytest.mark.parametrize("idx", [
+    np.s_[2:5], np.s_[:, 1:3], np.s_[1:4, :, 2], np.s_[-1, 1:], np.s_[..., 0], np.s_[:, :, 1:3],
+    np.s_[3:1], np.s_[:, ::2], np.s_[:, ::-1, 1:], np.s_[None, 1:3], np.s_[1:3, None, 2],
+    np.s_[:, [0, 2]], np.s_[np.int64(2), :, 1:], np.s_[:], np.s_[..., None],
+])
+def test_basic_indexing_matches_numpy(idx):
+    a = np.arange(6 * 5 * 4, dtype=np.float32).reshape(6, 5, 4)
+    got = cml.Tensor(a)[idx].numpy()
+    assert got.shape == a[idx].shape
+    np.testing.assert_array_equal(got, a[idx])

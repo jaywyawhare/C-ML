@@ -67,4 +67,13 @@ void cml_graph_cache_forget_tensor(struct Tensor* t);
  */
 void cml_plan_record_tensor(CMLExecutionPlan* plan, size_t idx, struct Tensor* t);
 
+/**
+ * Give @p to the plan buffer that @p from holds; nothing may read @p from afterwards.
+ * @param plan (CMLExecutionPlan*)
+ * @param from (struct Tensor*)
+ * @param to (struct Tensor*) - without a buffer of its own
+ * @return (bool) - false when @p from holds no buffer of @p plan
+ */
+bool cml_plan_hand_over(CMLExecutionPlan* plan, struct Tensor* from, struct Tensor* to);
+
 #endif

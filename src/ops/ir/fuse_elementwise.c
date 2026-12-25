@@ -238,6 +238,8 @@ static int fe_build_movement_map(Tensor* in, int64_t onumel, Tensor** base_out, 
     while (base && base->ir_node && cml_ir_is_view_op(((struct IRNode*)base->ir_node)->type) &&
            nc < FE_ST_MAXCHAIN) {
         struct IRNode* mv = (struct IRNode*)base->ir_node;
+        if (mv->is_executed && base->data)
+            break;
         if (!mv->inputs || mv->num_inputs < 1 || !mv->inputs[0])
             return 0;
         chain[nc++] = mv;

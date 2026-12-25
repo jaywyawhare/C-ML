@@ -175,9 +175,8 @@ int cml_dist_allreduce(Tensor* tensor, DistReduceOp op) {
         LOG_ERROR("Distributed not initialized");
         return -1;
     }
-    if (!g_default_group->ops->allreduce)
+    if (!g_default_group->ops->allreduce || tensor_before_write(tensor) != 0)
         return -1;
-
     return g_default_group->ops->allreduce(tensor, op, g_default_group->backend_ctx);
 }
 
@@ -190,9 +189,8 @@ int cml_dist_allreduce(Tensor* tensor, DistReduceOp op) {
 int cml_dist_broadcast(Tensor* tensor, int src_rank) {
     if (!g_default_group || !g_default_group->initialized)
         return -1;
-    if (!g_default_group->ops->broadcast)
+    if (!g_default_group->ops->broadcast || tensor_before_write(tensor) != 0)
         return -1;
-
     return g_default_group->ops->broadcast(tensor, src_rank, g_default_group->backend_ctx);
 }
 
@@ -249,7 +247,7 @@ int cml_dist_send(Tensor* tensor, int dst_rank, int tag) {
 int cml_dist_recv(Tensor* tensor, int src_rank, int tag) {
     if (!g_default_group || !g_default_group->initialized)
         return -1;
-    if (!g_default_group->ops->recv)
+    if (!g_default_group->ops->recv || tensor_before_write(tensor) != 0)
         return -1;
     return g_default_group->ops->recv(tensor, src_rank, tag, g_default_group->backend_ctx);
 }

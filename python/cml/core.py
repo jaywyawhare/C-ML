@@ -341,6 +341,7 @@ def _copy_array(arr, dtype=None):
     c_tensor = lib.tensor_from_data(ffi.from_buffer(arr), arr.shape, arr.ndim, _COPY_CONFIGS[dtype])
     if not c_tensor:
         raise RuntimeError("Failed to create tensor from numpy array")
+    lib.tensor_track_writes(c_tensor)
     return c_tensor
 
 
@@ -1397,7 +1398,7 @@ class Tensor:
         if t.numel == 0:
             return np.empty(self.shape, dtype=DTYPE_TO_NUMPY[t.dtype])
 
-        data_ptr = lib.tensor_data_ptr(t)
+        data_ptr = ffi.NULL if lib.tensor_ensure_executed(t) else t.data
         if data_ptr == ffi.NULL:
             raise RuntimeError("Tensor data is null after execution")
 
@@ -1609,6 +1610,35 @@ class Tensor:
             stride *= size
         return flat_idx
 
+    def _basic_view(self, items) -> Optional["Tensor"]:
+        """Index by in-range ints and unit-step slices as one shrink, else None."""
+        shape = self.shape
+        nd = len(shape)
+        starts, ends, kept = [0] * nd, list(shape), []
+        if len(items) > nd:
+            return None
+        for dim, item in enumerate(items):
+            size = shape[dim]
+            if isinstance(item, slice):
+                start, stop, step = item.indices(size)
+                if step != 1:
+                    return None
+                stop = max(start, stop)
+                kept.append(stop - start)
+            elif isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+                start = int(item) + (size if item < 0 else 0)
+                if not 0 <= start < size:
+                    return None
+                stop = start + 1
+            else:
+                return None
+            starts[dim], ends[dim] = start, stop
+        kept += shape[len(items):]
+        if not kept:
+            return None
+        t = Tensor(lib.uop_shrink(self._tensor, starts, ends, nd))
+        return t if len(kept) == nd else t.reshape(kept)
+
     def __getitem__(self, idx):
         """Index/slice the tensor (``t[...]``), numpy/torch-style.
 
@@ -1636,14 +1666,21 @@ class Tensor:
             raise IndexError("an index can only have a single ellipsis ('...')")
         if n_ellipsis:
             pos = items.index(Ellipsis)
-            fill = (slice(None),) * (nd - (len(items) - 1))
+            fill = (slice(None),) * (nd + 1 - sum(it is not None for it in items))
             items = items[:pos] + fill + items[pos + 1:]
 
+        view = self._basic_view(items)
+        if view is not None:
+            return view
+
+        copies = any(not (it is None or isinstance(it, slice) and it.step in (None, 1))
+                     for it in items)
         t = self
         dim = 0
         for item in items:
             if item is None:
                 t = t.unsqueeze(dim)
+                dim += 1
                 continue
             shp = t.shape
             if dim >= len(shp):
@@ -1666,7 +1703,8 @@ class Tensor:
                 if st < 0:
                     t = t.flip(dim)
                     s, e, st = size - 1 - s, size - 1 - e, -st
-                t = t._shrink_dim(dim, s, max(s, e), st)
+                if not copies or (s, e, st) != (0, size, 1):
+                    t = t._shrink_dim(dim, s, max(s, e), st)
                 dim += 1
                 continue
 

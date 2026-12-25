@@ -327,6 +327,19 @@ void cml_graph_cache_forget_tensor(Tensor* t) {
     t->plan_slot = NULL;
 }
 
+bool cml_plan_hand_over(CMLExecutionPlan* plan, Tensor* from, Tensor* to) {
+    if (!plan || !from->plan_slot || from->plan_slot < plan->output_tensors ||
+        from->plan_slot >= plan->output_tensors + plan->num_nodes)
+        return false;
+    size_t i = (size_t)(from->plan_slot - plan->output_tensors);
+    if (from->data != plan->buffers[i])
+        return false;
+    cml_plan_record_tensor(plan, i, to);
+    to->data      = plan->buffers[i];
+    to->owns_data = false;
+    return true;
+}
+
 void cml_plan_record_tensor(CMLExecutionPlan* plan, size_t idx, Tensor* t) {
     Tensor** slot = &plan->output_tensors[idx];
     if (*slot && *slot != t && (*slot)->plan_slot == slot)

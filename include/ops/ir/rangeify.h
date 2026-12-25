@@ -12,6 +12,13 @@ extern "C" {
  */
 int cml_rangeify_exec_movement(struct IRNode* node);
 
+/**
+ * First input element of a movement op whose output is one contiguous run of its input, else -1.
+ * @param node struct IRNode*
+ * @return int64_t
+ */
+int64_t cml_rangeify_run_start(struct IRNode* node);
+
 typedef enum {
     RG_SUMMAND_CONST,
     RG_SUMMAND_LINEAR,

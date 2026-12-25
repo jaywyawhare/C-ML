@@ -152,6 +152,8 @@ Tensor* tensor_strided_view(Tensor* t, int* shape, int ndim, size_t* strides,
         LOG_ERROR("Invalid arguments to tensor_as_strided");
         return NULL;
     }
+    if (t->snapshot_link && tensor_before_write(t) != 0)
+        return NULL;
 
     Tensor* view = tensor_struct_new();
     if (!view) {
@@ -182,6 +184,7 @@ Tensor* tensor_strided_view(Tensor* t, int* shape, int ndim, size_t* strides,
 
     view->is_contiguous = tensor_check_is_contiguous(shape, strides, ndim);
     view->owns_data     = false;
+    view->write_tracked = t->write_tracked;
 
     view->grad          = NULL;
     view->requires_grad = t->requires_grad;

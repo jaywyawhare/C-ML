@@ -274,7 +274,15 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
  */
 void* tensor_data_ptr(Tensor* t) {
     int rc;
-    return tensor_data_ptr_rc(t, &rc);
+    void* data = tensor_data_ptr_rc(t, &rc);
+    if (!data || (!t->write_tracked && !t->storage))
+        return data;
+    if (tensor_before_write(t) != 0)
+        return NULL;
+    if (t->storage)
+        t->storage->escaped = true;
+    t->write_tracked = false;
+    return t->data;
 }
 
 /**
@@ -704,11 +712,8 @@ void tensor_print(Tensor* t) {
  * @return (float)
  */
 float tensor_get_float(Tensor* t, size_t idx) {
-    if (t && !t->is_executed) {
-        void* data = tensor_data_ptr(t);
-        if (!data)
-            return 0.0f;
-    }
+    if (t && !t->is_executed && tensor_ensure_executed(t) != 0)
+        return 0.0f;
     if (t && cml_flag_enabled(CML_FLAG_CHECK_OOB) && idx >= t->numel)
         LOG_ERROR("CHECK_OOB: tensor_get_float index %zu out of bounds (numel=%zu)", idx, t->numel);
     if (!t || !t->data || idx >= t->numel)
@@ -772,12 +777,9 @@ void tensor_set_float(Tensor* t, size_t idx, float value) {
         LOG_ERROR("CHECK_OOB: tensor_set_float index %zu out of bounds (numel=%zu)", idx, t->numel);
     if (!t || idx >= t->numel)
         return;
-    if (!t->is_executed) {
-        void* data = tensor_data_ptr(t);
-        if (!data)
-            return;
-    }
-    if (!t->data)
+    if (!t->is_executed && tensor_ensure_executed(t) != 0)
+        return;
+    if (!t->data || tensor_before_write(t) != 0)
         return;
 
     size_t offset = tensor_flat_offset(t, idx);
@@ -1135,7 +1137,7 @@ int tensor_make_owned_contiguous(Tensor* t) {
 void tensor_detach_keep(Tensor* t) {
     if (!t)
         return;
-    if (tensor_make_owned_contiguous(t) != 0) {
+    if (!t->snapshot_link && tensor_make_owned_contiguous(t) != 0) {
         t->data = NULL;
         tensor_storage_release(t);
     }
@@ -1261,6 +1263,61 @@ void tensor_storage_share(Tensor* view, Tensor* src) {
     view->storage = s;
 }
 
+#define SNAPSHOT_MIN_BYTES 4096
+
+/**
+ * Move every snapshot of a storage block into a buffer of its own; -1 when out of memory.
+ * @param s (CMLTensorStorage*)
+ * @return (int)
+ */
+static int storage_copy_out(CMLTensorStorage* s) {
+    int rc = 0;
+    s->refs++;
+    while (rc == 0 && s->snapshots)
+        rc = tensor_make_owned_contiguous(s->snapshots);
+    s->refs--;
+    return rc;
+}
+
+void tensor_track_writes(Tensor* t) {
+    if (t && t->data && t->owns_data && !t->buffer_handle && !t->device_data)
+        t->write_tracked = true;
+}
+
+int tensor_before_write(Tensor* t) {
+    if (!t || !t->storage || !t->storage->snapshots)
+        return 0;
+    int rc = t->snapshot_link ? tensor_make_owned_contiguous(t) : storage_copy_out(t->storage);
+    if (rc != 0)
+        LOG_ERROR("out of memory copying a slice ahead of a write to its source");
+    return rc;
+}
+
+bool tensor_snapshot(Tensor* out, Tensor* src, size_t first) {
+    size_t esz = cml_dtype_size(src->dtype);
+    if (!src->write_tracked || (src->storage && src->storage->escaped) || src->device_data ||
+        !src->data || !tensor_is_contiguous(src) || src->requires_grad || out->requires_grad ||
+        first + out->numel > src->numel || out->dtype != src->dtype || out->device != src->device ||
+        out->numel * esz < SNAPSHOT_MIN_BYTES)
+        return false;
+    tensor_release_data(out);
+    tensor_storage_share(out, src);
+    CMLTensorStorage* s = out->storage;
+    if (!s)
+        return false;
+    out->data          = (char*)src->data + first * esz;
+    out->owns_data     = false;
+    out->write_tracked = true;
+    tensor_set_contiguous_layout(out);
+    out->snapshot_next = s->snapshots;
+    out->snapshot_link = &s->snapshots;
+    if (s->snapshots)
+        s->snapshots->snapshot_link = &out->snapshot_next;
+    s->snapshots = out;
+    s->num_snapshots++;
+    return true;
+}
+
 /**
  * Drop a tensor's hold on its shared storage, freeing the buffer when no holder is left.
  * @param t (Tensor*)
@@ -1271,6 +1328,16 @@ void tensor_storage_release(Tensor* t) {
         return;
     CMLTensorStorage* s = t->storage;
     t->storage          = NULL;
+    if (t->snapshot_link) {
+        *t->snapshot_link = t->snapshot_next;
+        if (t->snapshot_next)
+            t->snapshot_next->snapshot_link = t->snapshot_link;
+        t->snapshot_next = NULL;
+        t->snapshot_link = NULL;
+        s->num_snapshots--;
+    }
+    if (s->refs - 1 == s->num_snapshots && s->num_snapshots > 0)
+        storage_copy_out(s);
     if (--s->refs > 0)
         return;
 
@@ -2406,8 +2473,7 @@ int tensor_assign(Tensor* t, Tensor* src) {
             return -1;
     }
 
-    tensor_ensure_executed(src);
-    if (!src->data)
+    if (!tensor_data_ptr(src))
         return -1;
 
     size_t nbytes = t->numel * cml_dtype_size(t->dtype);
@@ -2424,6 +2490,7 @@ int tensor_assign(Tensor* t, Tensor* src) {
     }
 
     tensor_release_data(t);
+    t->write_tracked = false;
 
     if (t->device == src->device) {
         t->data           = src->data;
@@ -2485,6 +2552,8 @@ int tensor_assign_data(Tensor* t, const void* data, size_t nbytes) {
         t->owns_data = true;
     }
 
+    if (tensor_before_write(t) != 0)
+        return -1;
     if (tensor_is_contiguous(t)) {
         memcpy(t->data, data, nbytes);
     } else {

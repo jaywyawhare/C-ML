@@ -543,7 +543,7 @@ static Tensor* cml_inplace_binary(Tensor* a, Tensor* b, CMLInplaceKind k) {
     }
     if (tensor_realize(a) != 0 || tensor_realize(b) != 0)
         return NULL;
-    if (!a->data || !b->data)
+    if (!a->data || !b->data || tensor_before_write(a) != 0)
         return NULL;
     if (a->dtype != DTYPE_FLOAT32 || b->dtype != DTYPE_FLOAT32) {
         LOG_ERROR("in-place ops are float32-only");

@@ -55,6 +55,9 @@ typedef struct CMLTensorStorage {
     bool from_buffer_cache;
     bool device_data;
     DeviceType device;
+    bool escaped;
+    struct Tensor* snapshots;
+    int num_snapshots;
 } CMLTensorStorage;
 
 typedef struct Tensor {
@@ -102,6 +105,9 @@ typedef struct Tensor {
     bool shared_scalar;
     int lent_refs;
     struct Tensor** plan_slot;
+    bool write_tracked;
+    struct Tensor* snapshot_next;
+    struct Tensor** snapshot_link;
 } Tensor;
 
 size_t cml_dtype_size(DType dtype);
@@ -262,6 +268,30 @@ void tensor_detach_keep(Tensor* t);
  */
 void tensor_storage_share(Tensor* view, Tensor* src);
 void tensor_storage_release(Tensor* t);
+
+/**
+ * Promise that t's buffer is only written through the library, so slices of it may read in place.
+ * @param t (Tensor*)
+ * @return (void)
+ */
+void tensor_track_writes(Tensor* t);
+
+/**
+ * Make out read src's elements from `first` on in place until either tensor is written.
+ * @param out (Tensor*) - loses any data it holds
+ * @param src (Tensor*)
+ * @param first (size_t)
+ * @return (bool) - false when out needs a copy
+ */
+bool tensor_snapshot(Tensor* out, Tensor* src, size_t first);
+
+/**
+ * Give t's snapshots, or t itself when it is one, their own copies ahead of a write to t.
+ * @param t (Tensor*)
+ * @return (int) - 0, or -1 when out of memory
+ */
+int tensor_before_write(Tensor* t);
+
 /**
  * Release a tensor's shared storage once its data lives elsewhere; no-op while it is a view.
  * @param t (Tensor*)

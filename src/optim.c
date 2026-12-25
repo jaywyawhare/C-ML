@@ -188,16 +188,18 @@ static bool grads_host_ready(Optimizer* optimizer) {
  */
 static void adopt_param_data(Tensor* param, Tensor* updated) {
     tensor_ensure_executed(updated);
+    if (tensor_before_write(param) != 0)
+        return;
 
-    void* old_data             = param->data;
-    bool old_owns              = param->owns_data;
-    bool old_cache             = param->from_buffer_cache;
+    Tensor old                 = *param;
+    param->storage             = updated->storage;
     param->data                = updated->data;
     param->owns_data           = updated->owns_data;
     param->from_buffer_cache   = updated->from_buffer_cache;
-    updated->data              = old_data;
-    updated->owns_data         = old_owns;
-    updated->from_buffer_cache = old_cache;
+    updated->storage           = old.storage;
+    updated->data              = old.data;
+    updated->owns_data         = old.owns_data;
+    updated->from_buffer_cache = old.from_buffer_cache;
     tensor_free(updated);
 }
 

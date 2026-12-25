@@ -464,6 +464,7 @@ ffi.cdef(
     bool tensor_is_scalar(Tensor* t);
     bool tensor_is_contiguous(Tensor* t);
     Tensor* tensor_from_data(const void* data, const int* shape, int ndim, const TensorConfig* config);
+    void tensor_track_writes(Tensor* t);
 
     // Lazy view/index ops (from ops/uops.h)
 

@@ -6310,6 +6310,7 @@ typedef struct {
 typedef struct {
     CMLExecStep* steps;
     size_t num_steps;
+    CMLExecutionPlan* plan;
 #ifdef CML_HAS_LLVM_BACKEND
     CMLLLVMBackend* jit;
 #endif
@@ -6529,26 +6530,77 @@ static void exec_record_failure(struct IRNode* node, bool quiet, int* first_erro
         *first_error = -1;
 }
 
+#define RESHAPE_SCAN_MIN 4096
+
+/**
+ * Whether `node` is the only node of the graph that reads its first input.
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+static bool only_reader(const struct IRNode* node) {
+    const Tensor* in = node->inputs[0];
+    for (const struct IRNode* n = in->ir_node->next; n; n = n->next)
+        for (int k = 0; n != node && n->inputs && k < n->num_inputs; k++)
+            if (n->inputs[k] == in)
+                return false;
+    return true;
+}
+
 /**
  * Give a reshape its input's buffer instead of a copy when nothing else holds that input.
  * @param node (struct IRNode*)
+ * @param plan (CMLExecutionPlan*) - plan the program runs with, or NULL
  * @return (bool) - false when the reshape still has to run
  */
-static bool reshape_takes_input(struct IRNode* node) {
+static bool reshape_takes_input(struct IRNode* node, CMLExecutionPlan* plan) {
     Tensor *out = node->output,
            *in  = node->num_inputs == 1 && node->inputs ? node->inputs[0] : NULL;
     if ((node->type != UOP_RESHAPE && node->type != UOP_FLATTEN && node->type != UOP_UNFLATTEN) ||
         node->requires_grad || !in || !in->data || !in->ir_node || !in->ir_node->is_executed ||
         in->external_refs > 0 || in->ref_count > 1 + in->lent_refs + in->graph_internal ||
-        !in->owns_data || !in->is_contiguous || in->storage_offset != 0 ||
-        in->numel != out->numel || in->dtype != out->dtype || in->device != out->device ||
-        out->storage || (out->data && out->owns_data))
+        !in->is_contiguous || in->storage_offset != 0 || in->numel != out->numel ||
+        in->dtype != out->dtype || in->device != out->device || out->storage ||
+        (out->data && out->owns_data))
         return false;
-    tensor_storage_share(out, in);
-    if (!out->storage)
+    if (in->owns_data) {
+        tensor_storage_share(out, in);
+        if (!out->storage)
+            return false;
+        out->data      = in->data;
+        out->owns_data = false;
+    } else {
+        if (in->storage || out->numel < RESHAPE_SCAN_MIN || !only_reader(node) ||
+            !cml_plan_hand_over(plan, in, out))
+            return false;
+        if (in->ir_context)
+            cml_intern_remove(in->ir_context->intern_table, in->ir_node);
+    }
+    mark_executed(node);
+    return true;
+}
+
+/**
+ * Whether CPU executes go through TinyJit: TINYJIT=1, or the TINYJIT_REPLAY opt-in.
+ * @return (int)
+ */
+static int cml_tinyjit_active(void) {
+    return cml_flag_enabled(CML_FLAG_TINYJIT) || cml_flag_enabled(CML_FLAG_TINYJIT_REPLAY);
+}
+
+/**
+ * Let a movement op that keeps one contiguous run of its input read it in place, copy-on-write.
+ * @param node (struct IRNode*)
+ * @return (bool) - false when the node still has to run
+ */
+static bool view_shares_input(struct IRNode* node) {
+    Tensor *out = node->output,
+           *in  = node->num_inputs == 1 && node->inputs ? node->inputs[0] : NULL;
+    if (!in || !in->write_tracked || !cml_ir_is_view_op(node->type) || cml_tinyjit_active() ||
+        (node->type == UOP_RESHAPE && out->storage))
         return false;
-    out->data      = in->data;
-    out->owns_data = false;
+    int64_t start = cml_rangeify_run_start(node);
+    if (start < 0 || !tensor_snapshot(out, in, (size_t)start))
+        return false;
     mark_executed(node);
     return true;
 }
@@ -6577,7 +6629,7 @@ static int cml_run_program(const CMLExecProgram* prog) {
             continue;
         }
 
-        if (reshape_takes_input(node)) {
+        if (view_shares_input(node) || reshape_takes_input(node, prog->plan)) {
             g_total_nodes_executed++;
             continue;
         }
@@ -6728,7 +6780,7 @@ static int cpu_execute_ir_impl(CMLGraph_t ir) {
         }
     }
 
-    CMLExecProgram prog = {0};
+    CMLExecProgram prog = {.plan = plan && plan->valid ? plan : NULL};
     if (cml_lower_to_program(start, &prog) != 0)
         return -1;
     int rc = cml_run_program(&prog);
@@ -6795,14 +6847,6 @@ size_t cml_ir_tinyjit_replay_hits(void) {
     return h;
 }
 static __thread int g_in_jit = 0;
-
-/**
- * Whether CPU executes go through TinyJit: TINYJIT=1, or the TINYJIT_REPLAY opt-in.
- * @return (int)
- */
-static int cml_tinyjit_active(void) {
-    return cml_flag_enabled(CML_FLAG_TINYJIT) || cml_flag_enabled(CML_FLAG_TINYJIT_REPLAY);
-}
 
 /**
  * Reset executed flags on op nodes so the next execute recomputes them; leaves keep their data.
@@ -7122,7 +7166,7 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
         if (node->is_used && !node->is_executed && node->output) {
             const double t0 = debug >= 2 ? cml_monotonic_ms() : 0.0;
             bool upstream   = exec_inputs_failed(node);
-            int rc          = upstream ? -1 : cpu_execute_node(node);
+            int rc          = upstream ? -1 : view_shares_input(node) ? 0 : cpu_execute_node(node);
             bool nonfinite  = rc == 0 && check_nan && exec_output_nonfinite(node, &first_error);
             if (debug >= 2)
                 exec_debug_step(step, node, CML_DISPATCH_CPU, cml_monotonic_ms() - t0,
