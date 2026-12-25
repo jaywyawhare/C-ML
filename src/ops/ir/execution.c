@@ -466,6 +466,13 @@ static int cml_index_read(const Tensor* t, size_t i) {
 }
 
 typedef struct {
+    const float *src, *w, *bias;
+    float* dst;
+    int in[3], pos[3], k[3], s[3], p[3], d[3];
+    size_t batch, groups, ic, oc, in_size, positions, taps, chunk;
+} ConvJob;
+
+typedef struct {
     const float *input, *bias, *U;
     float* output;
     int in_channels, out_channels, H, W, out_h, out_w, pad_h, pad_w, groups, tiles_h, tiles_w;
@@ -761,7 +768,23 @@ static int is_elementwise_binary(UOpType t) {
             }                                                                                      \
     } while (0)
 
-#define CML_FIRST_NAN(x, r) (sizeof(x) == sizeof(float) && (x) != (x) ? (x) + (x) : (r))
+#define DEFINE_FIRST_NAN(NAME, T, BITS)                                                            \
+    static inline T NAME(T x, T r) {                                                               \
+        T quiet  = x + x;                                                                          \
+        BITS nan = -(BITS)(x != x), quiet_bits, r_bits;                                            \
+        memcpy(&quiet_bits, &quiet, sizeof(quiet));                                                \
+        memcpy(&r_bits, &r, sizeof(r));                                                            \
+        r_bits = (quiet_bits & nan) | (r_bits & ~nan);                                             \
+        memcpy(&r, &r_bits, sizeof(r));                                                            \
+        return r;                                                                                  \
+    }
+
+DEFINE_FIRST_NAN(first_nan_f32, float, uint32_t)
+DEFINE_FIRST_NAN(first_nan_f64, double, uint64_t)
+
+#undef DEFINE_FIRST_NAN
+
+#define CML_FIRST_NAN(x, r) _Generic((x), float: first_nan_f32, double: first_nan_f64)(x, r)
 
 #define CML_BINARY_FLOAT(CTYPE)                                                                    \
     switch (type) {                                                                                \
@@ -833,8 +856,9 @@ static int is_elementwise_binary(UOpType t) {
  * @param dt (DType)
  * @return (int)
  */
-static int cpu_binary_generic(UOpType type, const void* in1, size_t s1, const void* in2, size_t s2,
-                              void* out, size_t n, DType dt) {
+CML_SIMD_CLONES static int cpu_binary_generic(UOpType type, const void* in1, size_t s1,
+                                              const void* in2, size_t s2, void* out, size_t n,
+                                              DType dt) {
     switch (dt) {
     case DTYPE_FLOAT32:
         CML_BINARY_FLOAT(float);
@@ -994,7 +1018,8 @@ static int is_elementwise_unary(UOpType t) {
  * @param dt (DType)
  * @return (int)
  */
-static int cpu_unary_generic(UOpType type, const void* in, void* out, size_t n, DType dt) {
+CML_SIMD_CLONES static int cpu_unary_generic(UOpType type, const void* in, void* out, size_t n,
+                                             DType dt) {
     switch (dt) {
     case DTYPE_FLOAT32:
         CML_UNARY_FLOAT(float, f);
@@ -1072,7 +1097,7 @@ typedef struct {
  * @param end (size_t)
  * @return (void)
  */
-static void typed_reduce_task(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void typed_reduce_task(void* data, size_t start, size_t end) {
     const TypedReduceJob* j = data;
     UOpType type            = j->type;
     size_t count = j->count, inner = j->inner;
@@ -1386,6 +1411,7 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
 }
 
 #define FE_BLK 512
+#define FUSED_MAX_STEPS 256
 
 /**
  * Resolve a fused operand to `bs` contiguous floats, or NULL when the operand is unused.
@@ -1421,6 +1447,8 @@ static inline const float* fused_operand_block(int ref, const float* const* ind,
             const float* p = b + cml_ixmap_at(m, &cur);
             run            = last < 0 ? 1 : m[4 + last] - cur.c[last];
             run            = run < bs - j ? run : bs - j;
+            if (run == bs && step == 1)
+                return p;
             if (step == 1)
                 memcpy(splat + j, p, (size_t)run * sizeof(float));
             else
@@ -1460,23 +1488,29 @@ static inline const float* fused_operand_block(int ref, const float* const* ind,
 
 #define FUSED_CASE(uop, expr)                                                                      \
     case uop:                                                                                      \
+        CML_SIMD_LOOP                                                                              \
         for (int j = 0; j < bs; j++)                                                               \
             dst[j] = (expr);                                                                       \
         break;
 
 #define FUSED_ARITH(uop, finite, nan)                                                              \
-    case uop:                                                                                      \
-        if (block_has_nan(pa, pb, bs))                                                             \
+    case uop: {                                                                                    \
+        int nans = (dst == pa || dst == pb) && block_has_nan(pa, pb, bs);                          \
+        if (!nans) {                                                                               \
+            CML_SIMD_LOOP                                                                          \
+            for (int j = 0; j < bs; j++) {                                                         \
+                float a = pa[j], b = pb[j];                                                        \
+                nans |= __builtin_isunordered(a, b) != 0;                                          \
+                dst[j] = (finite);                                                                 \
+            }                                                                                      \
+        }                                                                                          \
+        if (nans)                                                                                  \
             for (int j = 0; j < bs; j++) {                                                         \
                 float a = pa[j], b = pb[j];                                                        \
                 dst[j] = a != a ? a + a : (nan);                                                   \
             }                                                                                      \
-        else                                                                                       \
-            for (int j = 0; j < bs; j++) {                                                         \
-                float a = pa[j], b = pb[j];                                                        \
-                dst[j] = (finite);                                                                 \
-            }                                                                                      \
-        break;
+        break;                                                                                     \
+    }
 
 /**
  * Whether either operand block holds a NaN, whose payload depends on the operand order.
@@ -1485,7 +1519,7 @@ static inline const float* fused_operand_block(int ref, const float* const* ind,
  * @param n (int)
  * @return (bool)
  */
-static bool block_has_nan(const float* a, const float* b, int n) {
+CML_SIMD_CLONES static bool block_has_nan(const float* a, const float* b, int n) {
     int nan = 0;
     for (int j = 0; j < n; j++)
         nan |= (a[j] != a[j]) | (b[j] != b[j]);
@@ -1503,8 +1537,8 @@ static bool block_has_nan(const float* a, const float* b, int n) {
  * @param bs (int)
  * @return (void)
  */
-static void fused_eval_block(UOpType t, const float* pa, const float* pb, const float* pc, float k,
-                             float* dst, int bs) {
+CML_SIMD_CLONES static void fused_eval_block(UOpType t, const float* pa, const float* pb,
+                                             const float* pc, float k, float* dst, int bs) {
     switch (t) {
         FUSED_ARITH(UOP_ADD, a + b, a + b)
         FUSED_ARITH(UOP_SUB, a - b, a - b)
@@ -1532,7 +1566,9 @@ static void fused_eval_block(UOpType t, const float* pa, const float* pb, const 
     case UOP_SIN:
         simd_sin_f32(pa, dst, (size_t)bs);
         break;
-        FUSED_CASE(UOP_COS, cosf(pa[j]))
+    case UOP_COS:
+        simd_cos_f32(pa, dst, (size_t)bs);
+        break;
         FUSED_CASE(UOP_ABS, fabsf(pa[j]))
         FUSED_CASE(UOP_RELU, pa[j] < 0.0f ? 0.0f : pa[j])
         FUSED_CASE(UOP_CMPLT, pa[j] < pb[j] ? 1.0f : 0.0f)
@@ -1552,6 +1588,39 @@ static void fused_eval_block(UOpType t, const float* pa, const float* pb, const 
 
 #undef FUSED_CASE
 #undef FUSED_ARITH
+
+/**
+ * dst[j] = x[j] cmp y[j] ? a[j] : b[j] over a block of `bs` floats.
+ * @param cmp (UOpType) - a comparison
+ * @param x (const float*)
+ * @param y (const float*)
+ * @param a (const float*)
+ * @param b (const float*)
+ * @param dst (float*)
+ * @param bs (int)
+ * @return (void)
+ */
+CML_SIMD_CLONES static void fused_select_block(UOpType cmp, const float* x, const float* y,
+                                               const float* a, const float* b, float* dst, int bs) {
+#define SELECT_CASE(uop, op)                                                                       \
+    case uop:                                                                                      \
+        CML_SIMD_LOOP                                                                              \
+        for (int j = 0; j < bs; j++) {                                                             \
+            float yes = a[j], no = b[j];                                                           \
+            dst[j] = x[j] op y[j] ? yes : no;                                                      \
+        }                                                                                          \
+        break;
+    switch (cmp) {
+        SELECT_CASE(UOP_CMPLT, <)
+        SELECT_CASE(UOP_CMPLE, <=)
+        SELECT_CASE(UOP_CMPGT, >)
+        SELECT_CASE(UOP_CMPGE, >=)
+        SELECT_CASE(UOP_CMPEQ, ==)
+    default:
+        SELECT_CASE(UOP_CMPNE, !=)
+    }
+#undef SELECT_CASE
+}
 
 /**
  * Check every fused step's operand refs against the op's arity, prior steps and the input count.
@@ -1599,7 +1668,7 @@ static bool fused_refs_valid(const FusedElementwiseParams* fp, int ni, bool acc_
 static int fused_bind(const struct IRNode* node, const FusedElementwiseParams* fp, int first,
                       bool acc_ok, const float** ind, size_t* innum) {
     int ne = node->num_inputs - first;
-    if (!fp || fp->num_steps <= 0 || fp->num_steps > 256 || ne < 0 || ne > 32 ||
+    if (!fp || fp->num_steps <= 0 || fp->num_steps > FUSED_MAX_STEPS || ne < 0 || ne > 32 ||
         (ne > 0 && !node->inputs) || !fp->op || !fp->a || !fp->b || !fp->c || !fp->konst ||
         !fused_refs_valid(fp, ne, acc_ok))
         return -1;
@@ -1632,59 +1701,98 @@ static bool fused_index_maps_valid(const FusedElementwiseParams* fp, int ni, con
     return true;
 }
 
+typedef struct {
+    const FusedElementwiseParams* fp;
+    const float* const* ind;
+    const size_t* innum;
+    float* tmp;
+    int filled;
+    bool folded[FUSED_MAX_STEPS];
+} FusedRun;
+
 /**
- * Run every fused step over one block starting at flat index i0, writing the last step to dst.
+ * Whether a fused operand names an earlier step rather than an input or the accumulator.
+ * @param fp (const FusedElementwiseParams*)
+ * @param ref (int)
+ * @return (bool)
+ */
+static inline bool fused_ref_is_step(const FusedElementwiseParams* fp, int ref) {
+    return ref < 0 && ref >= -fp->num_steps;
+}
+
+/**
+ * Prepare to run a fused program, folding each comparison read only by one WHERE into it.
  * @param fp (const FusedElementwiseParams*)
  * @param ind (const float* const*)
  * @param innum (const size_t*)
- * @param tmp (float*)
+ * @param tmp (float*) - FE_BLK floats per step
+ * @return (FusedRun)
+ */
+static FusedRun fused_run_start(const FusedElementwiseParams* fp, const float* const* ind,
+                                const size_t* innum, float* tmp) {
+    FusedRun run              = {.fp = fp, .ind = ind, .innum = innum, .tmp = tmp};
+    int uses[FUSED_MAX_STEPS] = {0};
+    for (int s = 0; s < fp->num_steps; s++) {
+        int refs[3] = {fp->a[s], fp->b[s], fp->c[s]};
+        for (int k = 0; k < 3; k++)
+            if (fused_ref_is_step(fp, refs[k]))
+                uses[-refs[k] - 1]++;
+    }
+    for (int s = 0; s < fp->num_steps; s++)
+        if (fp->op[s] == UOP_WHERE && fused_ref_is_step(fp, fp->a[s])) {
+            int mask         = -fp->a[s] - 1;
+            run.folded[mask] = uses[mask] == 1 && is_comparison_op(fp->op[mask]);
+        }
+    return run;
+}
+
+/**
+ * Run every fused step over one block starting at flat index i0, writing the last step to dst.
+ * @param run (FusedRun*)
  * @param i0 (size_t)
  * @param bs (int)
  * @param acc (const float*)
  * @param dst (float*)
  * @return (void)
  */
-static void fused_run_block(const FusedElementwiseParams* fp, const float* const* ind,
-                            const size_t* innum, float* tmp, size_t i0, int bs, const float* acc,
-                            float* dst) {
-    float sa[FE_BLK], sb[FE_BLK], sc[FE_BLK];
-    int ns = fp->num_steps;
-    for (int s = 0; s < ns; s++) {
-        const float* pa =
-            fp->a[s] == MATMUL_ACC_REF
-                ? acc
-                : fused_operand_block(fp->a[s], ind, innum, tmp, i0, bs, sa, fp->in_map);
-        const float* pb =
-            fp->b[s] == MATMUL_ACC_REF
-                ? acc
-                : fused_operand_block(fp->b[s], ind, innum, tmp, i0, bs, sb, fp->in_map);
-        const float* pc =
-            fp->c[s] == MATMUL_ACC_REF
-                ? acc
-                : fused_operand_block(fp->c[s], ind, innum, tmp, i0, bs, sc, fp->in_map);
-        float* out = s == ns - 1 ? dst : tmp + (size_t)s * FE_BLK;
-        fused_eval_block(fp->op[s], pa, pb, pc, fp->konst[s], out, bs);
+static void fused_run_block(FusedRun* run, size_t i0, int bs, const float* acc, float* dst) {
+    const FusedElementwiseParams* fp = run->fp;
+    float splat[4][FE_BLK];
+#define OPERAND(ref, slot)                                                                         \
+    ((ref) == MATMUL_ACC_REF ? acc                                                                 \
+                             : fused_operand_block(ref, run->ind, run->innum, run->tmp, i0, bs,    \
+                                                   splat[slot], fp->in_map))
+    int last = fp->num_steps - 1;
+    for (int s = 0; s <= last; s++) {
+        float* out = s == last ? dst : run->tmp + (size_t)s * FE_BLK;
+        if (run->folded[s] || (fp->op[s] == UOP_FILL && s != last && bs <= run->filled))
+            continue;
+        const float *pb = OPERAND(fp->b[s], 1), *pc = OPERAND(fp->c[s], 2);
+        int mask = fp->op[s] == UOP_WHERE && fused_ref_is_step(fp, fp->a[s]) ? -fp->a[s] - 1 : s;
+        int from = run->folded[mask] ? mask : s;
+        const float* pa = OPERAND(fp->a[from], 0);
+        if (from != s)
+            fused_select_block(fp->op[from], pa, OPERAND(fp->b[from], 3), pb, pc, out, bs);
+        else
+            fused_eval_block(fp->op[s], pa, pb, pc, fp->konst[s], out, bs);
     }
+#undef OPERAND
+    run->filled = bs > run->filled ? bs : run->filled;
 }
 
 /**
  * Evaluate a fused program over flat indices [start, start + n) into dst, block by block.
- * @param fp (const FusedElementwiseParams*)
- * @param ind (const float* const*)
- * @param innum (const size_t*)
- * @param tmp (float*)
+ * @param run (FusedRun*)
  * @param start (size_t)
  * @param n (size_t)
  * @param dst (float*)
  * @param dst_is_acc (bool)
  * @return (void)
  */
-static void fused_eval_range(const FusedElementwiseParams* fp, const float* const* ind,
-                             const size_t* innum, float* tmp, size_t start, size_t n, float* dst,
-                             bool dst_is_acc) {
+static void fused_eval_range(FusedRun* run, size_t start, size_t n, float* dst, bool dst_is_acc) {
     for (size_t j = 0; j < n; j += FE_BLK) {
         int bs = (int)((n - j) < FE_BLK ? (n - j) : (size_t)FE_BLK);
-        fused_run_block(fp, ind, innum, tmp, start + j, bs, dst_is_acc ? dst + j : NULL, dst + j);
+        fused_run_block(run, start + j, bs, dst_is_acc ? dst + j : NULL, dst + j);
     }
 }
 
@@ -1713,7 +1821,8 @@ static void fused_task(void* data, size_t start, size_t end) {
         return;
     }
     size_t i0 = start * FE_BLK, i1 = end * FE_BLK < job->total ? end * FE_BLK : job->total;
-    fused_eval_range(job->fp, job->ind, job->innum, tmp, i0, i1 - i0, job->out + i0, job->epilogue);
+    FusedRun run = fused_run_start(job->fp, job->ind, job->innum, tmp);
+    fused_eval_range(&run, i0, i1 - i0, job->out + i0, job->epilogue);
     cml_free(tmp);
 }
 
@@ -1804,7 +1913,7 @@ static void batch_gemm_task(void* data, size_t start, size_t end) {
  * @param len (size_t)
  * @return (float)
  */
-static float max_run_f32(const float* in, size_t len) {
+CML_SIMD_CLONES static float max_run_f32(const float* in, size_t len) {
     enum { LANES = 32 };
     if (len >= 2 * LANES) {
         float lane[LANES];
@@ -1840,8 +1949,8 @@ static float max_run_f32(const float* in, size_t len) {
  * @param out (float*)
  * @return (void)
  */
-static void reduce_slab_f32(UOpType t, const float* in, size_t len, size_t w, size_t stride,
-                            float* out) {
+CML_SIMD_CLONES static void reduce_slab_f32(UOpType t, const float* in, size_t len, size_t w,
+                                            size_t stride, float* out) {
     if (t == UOP_MAX_REDUCE) {
         if (w == 1 && stride == 1) {
             out[0] = max_run_f32(in, len);
@@ -1894,16 +2003,16 @@ static void reduce_prologue_task(void* data, size_t start, size_t end) {
         atomic_store(&j->failed, true);
         return;
     }
-    float* slab = tmp + scratch;
+    float* slab  = tmp + scratch;
+    FusedRun run = fused_run_start(fp, j->ind, j->innum, tmp);
     for (size_t b = start; b < end; b++) {
         size_t o = b / j->blocks, c0 = b % j->blocks * width;
         size_t w = inner - c0 < width ? inner - c0 : width;
         if (w == inner)
-            fused_eval_range(fp, j->ind, j->innum, tmp, o * len * inner, len * inner, slab, false);
+            fused_eval_range(&run, o * len * inner, len * inner, slab, false);
         else
             for (size_t r = 0; r < len; r++)
-                fused_eval_range(fp, j->ind, j->innum, tmp, (o * len + r) * inner + c0, w,
-                                 slab + r * w, false);
+                fused_eval_range(&run, (o * len + r) * inner + c0, w, slab + r * w, false);
         reduce_slab_f32(j->node->type, slab, len, w, w, j->out + o * inner + c0);
     }
     cml_free(tmp);
@@ -1939,11 +2048,14 @@ static void reduce_run_task(void* data, size_t start, size_t end) {
         atomic_store(&j->failed, true);
         return;
     }
+    FusedRun run;
+    if (tmp)
+        run = fused_run_start(fp, j->pro->ind, j->pro->innum, tmp);
     for (size_t k = start; k < end; k++) {
         size_t at = j->at[k], n = j->at[k + 1] - at;
-        const float* in = fp ? tmp + scratch : j->in + at;
-        if (fp)
-            fused_eval_range(fp, j->pro->ind, j->pro->innum, tmp, at, n, tmp + scratch, false);
+        const float* in = tmp ? tmp + scratch : j->in + at;
+        if (tmp)
+            fused_eval_range(&run, at, n, tmp + scratch, false);
         j->part[k] = j->type == UOP_MAX_REDUCE ? max_run_f32(in, n) : simd_sum_float(in, n);
     }
     cml_free(tmp);
@@ -2062,7 +2174,7 @@ static void reduce_columns_task(void* data, size_t start, size_t end) {
  * @param top (float)
  * @return (void)
  */
-static void exp_shifted(const float* in, float* out, size_t n, float top) {
+CML_SIMD_CLONES static void exp_shifted(const float* in, float* out, size_t n, float top) {
     for (size_t i = 0; i < n; i++)
         out[i] = in[i] - top;
     simd_libm_exp_f32(out, out, n);
@@ -2075,7 +2187,7 @@ static void exp_shifted(const float* in, float* out, size_t n, float top) {
  * @param end (size_t)
  * @return (void)
  */
-static void softmax_lanes_task(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void softmax_lanes_task(void* data, size_t start, size_t end) {
     const ReduceJob* j = data;
     float top[LANE_BLOCK], sum[LANE_BLOCK];
     for (size_t lane = start, w; lane < end; lane += w) {
@@ -2122,8 +2234,8 @@ static void softmax_lanes_task(void* data, size_t start, size_t end) {
  * @param at (uint32_t*)
  * @return (void)
  */
-static void arg_lanes(const float* in, size_t len, size_t w, size_t stride, bool largest,
-                      float* restrict best, uint32_t* restrict at) {
+CML_SIMD_CLONES static void arg_lanes(const float* in, size_t len, size_t w, size_t stride,
+                                      bool largest, float* restrict best, uint32_t* restrict at) {
     float sign = largest ? 1.0f : -1.0f;
     for (size_t c = 0; c < w; c++) {
         best[c] = in[c] * sign;
@@ -2173,16 +2285,17 @@ static size_t arg_run(const float* in, size_t len, bool largest) {
  * @param in (const float*)
  * @param len (size_t)
  * @param w (size_t) - at most LANE_BLOCK, or LANE_GATHER unless lanes are adjacent
- * @param stride (size_t) - elements between rows
+ * @param stride (size_t) - elements between rows; 1 unless lanes are adjacent
  * @param step (size_t) - elements between lanes
  * @param out (float*)
  * @return (void)
  */
-static void fold_lanes(UOpType t, const float* in, size_t len, size_t w, size_t stride, size_t step,
-                       float* out) {
+CML_SIMD_CLONES static void fold_lanes(UOpType t, const float* in, size_t len, size_t w,
+                                       size_t stride, size_t step, float* out) {
+    enum { ROWS = 64 };
     double acc[LANE_BLOCK], aux[LANE_BLOCK] = {0};
-    float tmp[LANE_GATHER];
-    int passes = t == UOP_LOGSUMEXP || t == UOP_VAR || t == UOP_STD ? 2 : 1;
+    float tmp[ROWS * LANE_GATHER];
+    bool centred = t == UOP_LOGSUMEXP || t == UOP_VAR || t == UOP_STD;
     for (size_t c = 0; c < w; c++)
         acc[c] = t == UOP_PROD || t == UOP_ALL               ? 1.0
                  : t == UOP_MIN_REDUCE || t == UOP_LOGSUMEXP ? (double)in[c * step]
@@ -2195,16 +2308,18 @@ static void fold_lanes(UOpType t, const float* in, size_t len, size_t w, size_t 
         }                                                                                          \
         break;                                                                                     \
     }
-    for (int pass = 0; pass < passes; pass++) {
+    for (int pass = 0; pass < 2; pass++) {
         for (size_t r = 0; r < len; r++) {
             const float* row = in + r * stride;
             if (step != 1 && w > 1) {
-                for (size_t c = 0; c < w; c++)
-                    tmp[c] = row[c * step];
-                row = tmp;
+                size_t at = r % ROWS, rows = len - r < ROWS ? len - r : ROWS;
+                if (at == 0)
+                    simd_transpose_block_f32(row, step, tmp, LANE_GATHER, w, rows);
+                row = tmp + at * LANE_GATHER;
             }
             switch (t) {
             case UOP_PROD:
+                LANES(pass == 0, acc[c] *= v)
                 LANES(true, acc[c] = acc[c] != acc[c] ? acc[c] : acc[c] * v)
             case UOP_ANY:
                 LANES(true, acc[c] = v != 0.0 ? 1.0 : acc[c])
@@ -2222,17 +2337,86 @@ static void fold_lanes(UOpType t, const float* in, size_t len, size_t w, size_t 
             if (w == 1 && ((t == UOP_ANY && acc[0] == 1.0) || (t == UOP_ALL && acc[0] == 0.0)))
                 break;
         }
-        if (passes == 2 && pass == 0 && t != UOP_LOGSUMEXP)
-            for (size_t c = 0; c < w; c++)
-                acc[c] /= (double)len;
+        int nan = 0;
+        for (size_t c = 0; c < w; c++)
+            nan |= acc[c] != acc[c];
+        if (!centred && !(t == UOP_PROD && nan))
+            break;
+        for (size_t c = 0; c < w && pass == 0 && t != UOP_LOGSUMEXP; c++)
+            acc[c] = t == UOP_PROD ? 1.0 : acc[c] / (double)len;
     }
 #undef LANES
     for (size_t c = 0; c < w; c++) {
         double v = aux[c] / (double)len;
-        out[c]   = (float)(passes == 1          ? acc[c]
+        out[c]   = (float)(!centred             ? acc[c]
                            : t == UOP_LOGSUMEXP ? (isinf(acc[c]) ? acc[c] : acc[c] + log(aux[c]))
                            : t == UOP_STD       ? sqrt(v)
                                                 : v);
+    }
+}
+
+/**
+ * Maximum of a softmax row: a leading NaN wins and later ones are skipped.
+ * @param x (const float*)
+ * @param n (int)
+ * @return (float)
+ */
+CML_SIMD_CLONES static float softmax_row_max(const float* x, int n) {
+    enum { LANES = 8 };
+    float m = x[0], lane[LANES];
+    int j   = 0;
+    for (int l = 0; l < LANES; l++)
+        lane[l] = m;
+    for (; j + LANES <= n; j += LANES)
+        for (int l = 0; l < LANES; l++)
+            lane[l] = x[j + l] > lane[l] ? x[j + l] : lane[l];
+    for (int l = 0; l < LANES; l++)
+        m = lane[l] > m ? lane[l] : m;
+    for (; j < n; j++)
+        m = x[j] > m ? x[j] : m;
+    return m;
+}
+
+/**
+ * LOGSUMEXP of w adjacent lanes or one run, refolding lanes that the error bound leaves unsure.
+ * @param in (const float*)
+ * @param len (size_t)
+ * @param w (size_t) - at most LANE_BLOCK
+ * @param stride (size_t) - elements between rows
+ * @param out (float*)
+ * @return (void)
+ */
+CML_SIMD_CLONES static void logsumexp_lanes(const float* in, size_t len, size_t w, size_t stride,
+                                            float* out) {
+    enum { RUN = 16 };
+    double top[LANE_BLOCK], sum[LANE_BLOCK] = {0};
+    bool run = w == 1 && stride == 1 && len >= RUN, fast = len < (size_t)1 << 24;
+    if (run) {
+        float most = softmax_row_max(in, fast ? (int)len : 1);
+        for (int l = 0; l < RUN; l++)
+            top[l] = most;
+        size_t rows = len / RUN;
+        fast        = fast && simd_exp_sum_f32(in, rows, RUN, RUN, top, sum) &&
+               simd_exp_sum_f32(in + rows * RUN, 1, RUN, len % RUN, top, sum);
+        for (int l = 1; l < RUN; l++)
+            sum[0] += sum[l];
+    } else {
+        float most[LANE_BLOCK];
+        memcpy(most, in, w * sizeof(float));
+        for (size_t r = 1; fast && r < len; r++)
+            for (size_t c = 0; c < w; c++)
+                most[c] = in[r * stride + c] > most[c] ? in[r * stride + c] : most[c];
+        for (size_t c = 0; c < w; c++)
+            top[c] = most[c];
+        fast = fast && simd_exp_sum_f32(in, len, stride, w, top, sum);
+    }
+    double slack = ((double)len + 16.0) * 0x1p-51;
+    for (size_t c = 0; c < w; c++) {
+        double rest = log(sum[c]), v = top[c] + rest;
+        double err = slack * (1.0 + fabs(top[c]) + fabs(rest));
+        out[c]     = (float)(v - err);
+        if (!fast || out[c] != (float)(v + err))
+            fold_lanes(UOP_LOGSUMEXP, in + c, len, 1, stride, 1, out + c);
     }
 }
 
@@ -2250,9 +2434,12 @@ static void reduce_lanes_task(void* data, size_t start, size_t end) {
         size_t m        = lane % j->inner;
         const float* in = j->in + (lane - m) * j->len + m;
         if (j->inner == 1) {
-            w = arg ? 1 : end - lane < LANE_GATHER ? end - lane : LANE_GATHER;
+            bool single = arg || j->type == UOP_LOGSUMEXP;
+            w           = single ? 1 : end - lane < LANE_GATHER ? end - lane : LANE_GATHER;
             if (arg)
                 j->out[lane] = (float)arg_run(in, j->len, largest);
+            else if (single)
+                logsumexp_lanes(in, j->len, 1, 1, j->out + lane);
             else
                 fold_lanes(j->type, in, j->len, w, 1, j->len, j->out + lane);
             continue;
@@ -2265,6 +2452,8 @@ static void reduce_lanes_task(void* data, size_t start, size_t end) {
             arg_lanes(in, j->len, w, j->inner, largest, best, at);
             for (size_t c = 0; c < w; c++)
                 j->out[lane + c] = (float)at[c];
+        } else if (j->type == UOP_LOGSUMEXP) {
+            logsumexp_lanes(in, j->len, w, j->inner, j->out + lane);
         } else {
             fold_lanes(j->type, in, j->len, w, j->inner, 1, j->out + lane);
         }
@@ -2335,7 +2524,7 @@ static inline double cum_step(UOpType kind, double run, double v) {
  * @param end (size_t)
  * @return (void)
  */
-static void cum_task(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void cum_task(void* data, size_t start, size_t end) {
     const CumJob j = *(const CumJob*)data;
     double init    = j.kind == UOP_CUMPROD  ? 1.0
                      : j.kind == UOP_CUMSUM ? 0.0
@@ -2615,8 +2804,8 @@ static int try_rangeify_movement(struct IRNode* node) {
  * @param n (size_t)
  * @return (bool) - false when the op has no kernel here
  */
-static bool unary_block_f32(UOpType t, const ClampParams* cp, const float* in, float* out,
-                            size_t n) {
+CML_SIMD_CLONES static bool unary_block_f32(UOpType t, const ClampParams* cp, const float* in,
+                                            float* out, size_t n) {
     switch (t) {
         UNARY_SIMD(UOP_NEG, simd_neg_f32)
         UNARY_SIMD(UOP_EXP, simd_exp_f32)
@@ -2881,7 +3070,8 @@ static inline float shift_f32(float a, float b, bool left) {
  * @param n (size_t)
  * @return (void)
  */
-static void binary_kernel_f32(UOpType t, DType dt, const void* const* in, void* dst, size_t n) {
+CML_SIMD_CLONES static void binary_kernel_f32(UOpType t, DType dt, const void* const* in, void* dst,
+                                              size_t n) {
     const float *pa = in[0], *pb = in[1];
     float* out = dst;
     (void)dt;
@@ -2893,9 +3083,9 @@ static void binary_kernel_f32(UOpType t, DType dt, const void* const* in, void* 
         }                                                                                          \
         break;
     switch (t) {
-        BINARY_CASE(UOP_ADD, a + b)
+        BINARY_CASE(UOP_ADD, CML_FIRST_NAN(a, a + b))
         BINARY_CASE(UOP_SUB, a - b)
-        BINARY_CASE(UOP_MUL, a * b)
+        BINARY_CASE(UOP_MUL, CML_FIRST_NAN(a, a * b))
         BINARY_CASE(UOP_DIV, a / b)
     case UOP_MAX:
         simd_max_f32(pa, pb, out, n);
@@ -2955,7 +3145,8 @@ static int exec_binary_f32(struct IRNode* node, Tensor* out, const float* a, con
  * @param n (size_t)
  * @return (void)
  */
-static void compare_kernel(UOpType t, DType dt, const void* const* in, void* dst, size_t n) {
+CML_SIMD_CLONES static void compare_kernel(UOpType t, DType dt, const void* const* in, void* dst,
+                                           size_t n) {
     bool swap     = t == UOP_CMPGT || t == UOP_CMPGE;
     const void *a = in[swap], *b = in[!swap];
     uint8_t* out = dst;
@@ -3063,7 +3254,8 @@ static void select_kernel_f32(UOpType t, DType dt, const void* const* in, void* 
  * @param n (size_t)
  * @return (void)
  */
-static void select_kernel(UOpType t, DType dt, const void* const* in, void* dst, size_t n) {
+CML_SIMD_CLONES static void select_kernel(UOpType t, DType dt, const void* const* in, void* dst,
+                                          size_t n) {
     const uint8_t* mask = in[0];
     (void)t;
 #define SELECT_CASE(esz, CTYPE)                                                                    \
@@ -3369,6 +3561,36 @@ not_empty_reduction:;
 }
 
 #define NORM_LANES 8
+#define SOFTMAX_LANES_MAX 4096
+
+/**
+ * Sum of each of `rows` consecutive rows in element order, squaring distances from a mean if given.
+ * @param x (const float*)
+ * @param n (size_t) - row length
+ * @param rows (int) - 1 or NORM_LANES
+ * @param mean (const float*) - one per row, or NULL to sum the elements themselves
+ * @param sum (float*)
+ * @return (void)
+ */
+static inline void rows_sum(const float* x, size_t n, int rows, const float* mean,
+                            float* restrict sum) {
+    enum { BLOCK = 64 };
+    float turned[BLOCK * NORM_LANES], total[NORM_LANES] = {0};
+    for (size_t at = 0, m; at < n; at += m) {
+        m              = n - at < BLOCK ? n - at : BLOCK;
+        const float* v = x + at;
+        if (rows == NORM_LANES) {
+            simd_transpose_block_f32(v, n, turned, NORM_LANES, NORM_LANES, m);
+            v = turned;
+        }
+        for (size_t j = 0; j < m; j++, v += rows)
+            for (int r = 0; r < rows; r++) {
+                float d = mean ? v[r] - mean[r] : v[r];
+                total[r] += mean ? d * d : d;
+            }
+    }
+    memcpy(sum, total, (size_t)rows * sizeof(float));
+}
 
 /**
  * Mean and inverse standard deviation, eps added to the variance, of `rows` consecutive rows.
@@ -3382,17 +3604,11 @@ not_empty_reduction:;
  */
 static inline void rows_inv_std(const float* x, int n, int rows, float eps, float* restrict mean,
                                 float* restrict inv) {
-    float sum[NORM_LANES] = {0}, var[NORM_LANES] = {0};
-    for (int j = 0; j < n; j++)
-        for (int r = 0; r < rows; r++)
-            sum[r] += x[(size_t)r * n + j];
+    float sum[NORM_LANES], var[NORM_LANES];
+    rows_sum(x, (size_t)n, rows, NULL, sum);
     for (int r = 0; r < rows; r++)
         mean[r] = sum[r] / (float)n;
-    for (int j = 0; j < n; j++)
-        for (int r = 0; r < rows; r++) {
-            float d = x[(size_t)r * n + j] - mean[r];
-            var[r] += d * d;
-        }
+    rows_sum(x, (size_t)n, rows, mean, var);
     for (int r = 0; r < rows; r++)
         inv[r] = 1.0f / sqrtf(var[r] / (float)n + eps);
 }
@@ -3409,8 +3625,8 @@ static inline void rows_inv_std(const float* x, int n, int rows, float eps, floa
  * @param inv (float*) - NORM_LANES entries kept between calls
  * @return (int) lane holding row r
  */
-static int norm_lane(const float* x, int n, size_t r, size_t lo, size_t hi, float eps, float* mean,
-                     float* inv) {
+CML_SIMD_CLONES static int norm_lane(const float* x, int n, size_t r, size_t lo, size_t hi,
+                                     float eps, float* mean, float* inv) {
     if (hi - lo < NORM_LANES) {
         rows_inv_std(x + r * n, n, 1, eps, mean, inv);
         return 0;
@@ -3420,28 +3636,6 @@ static int norm_lane(const float* x, int n, size_t r, size_t lo, size_t hi, floa
     if (r == group)
         rows_inv_std(x + first * n, n, NORM_LANES, eps, mean, inv);
     return (int)(r - first);
-}
-
-/**
- * Maximum of a softmax row: a leading NaN wins and later ones are skipped.
- * @param x (const float*)
- * @param n (int)
- * @return (float)
- */
-static float softmax_row_max(const float* x, int n) {
-    enum { LANES = 8 };
-    float m = x[0], lane[LANES];
-    int j   = 0;
-    for (int l = 0; l < LANES; l++)
-        lane[l] = m;
-    for (; j + LANES <= n; j += LANES)
-        for (int l = 0; l < LANES; l++)
-            lane[l] = x[j + l] > lane[l] ? x[j + l] : lane[l];
-    for (int l = 0; l < LANES; l++)
-        m = lane[l] > m ? lane[l] : m;
-    for (; j < n; j++)
-        m = x[j] > m ? x[j] : m;
-    return m;
 }
 
 typedef struct {
@@ -3458,7 +3652,7 @@ typedef struct {
  * @param end (size_t)
  * @return (void)
  */
-static void layernorm_bwd_rows(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void layernorm_bwd_rows(void* data, size_t start, size_t end) {
     const NormBwdJob* j = data;
     size_t D            = j->cols;
     float means[NORM_LANES], invs[NORM_LANES];
@@ -3491,7 +3685,7 @@ static void layernorm_bwd_rows(void* data, size_t start, size_t end) {
  * @param end (size_t)
  * @return (void)
  */
-static void layernorm_bwd_columns(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void layernorm_bwd_columns(void* data, size_t start, size_t end) {
     const NormBwdJob* j    = data;
     size_t D               = j->cols;
     float* restrict dgamma = j->out + j->rows * D, * restrict dbeta = dgamma + D;
@@ -3557,7 +3751,7 @@ static inline size_t channel_norm_slot(const ChannelNormJob* j, size_t r) {
  * @param end (size_t)
  * @return (void)
  */
-static void channel_norm_stats_task(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void channel_norm_stats_task(void* data, size_t start, size_t end) {
     ChannelNormJob* j = data;
     size_t n          = j->cols * (j->pooled ? 1 : j->per_group);
     float inv = 1.0f / (float)n, *tmp = j->shift ? cml_malloc(n * sizeof(float)) : NULL;
@@ -3591,8 +3785,9 @@ static void channel_norm_stats_task(void* data, size_t start, size_t end) {
  * @param dot (float*)
  * @return (void)
  */
-static void channel_norm_run_sums(const float* g, const float* x, size_t n, float shift,
-                                  float scale, float* sum, float* dot) {
+CML_SIMD_CLONES static void channel_norm_run_sums(const float* g, const float* x, size_t n,
+                                                  float shift, float scale, float* sum,
+                                                  float* dot) {
     enum { LANES = 16, BLOCK = 64 * LANES };
     double total = 0.0, total_dot = 0.0;
     for (size_t at = 0; at < n; at += BLOCK) {
@@ -3623,7 +3818,7 @@ static void channel_norm_run_sums(const float* g, const float* x, size_t n, floa
  * @param end (size_t)
  * @return (void)
  */
-static void channel_norm_task(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void channel_norm_task(void* data, size_t start, size_t end) {
     const ChannelNormJob* j = data;
     size_t n                = j->cols;
     for (size_t r = start; r < end; r++) {
@@ -3734,7 +3929,7 @@ typedef struct {
  * @param end (size_t)
  * @return (void)
  */
-static void max_reduce_bwd_task(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void max_reduce_bwd_task(void* data, size_t start, size_t end) {
     const MaxBwdJob* j = data;
     for (size_t o = start; o < end; o++)
         for (size_t at = 0, w; at < j->inner; at += w) {
@@ -3897,8 +4092,8 @@ static bool sdpa_f32(const struct IRNode* node, const float* const* in, float* o
  * @param c (float*)
  * @return (void)
  */
-static void gru_gates(const float* ih, const float* hh, size_t H, size_t n, float* restrict r,
-                      float* restrict z, float* restrict c) {
+CML_SIMD_CLONES static void gru_gates(const float* ih, const float* hh, size_t H, size_t n,
+                                      float* restrict r, float* restrict z, float* restrict c) {
     simd_add_f32(ih, hh, r, n);
     simd_sigmoid_f32(r, r, n);
     simd_add_f32(ih + H, hh + H, z, n);
@@ -3921,7 +4116,8 @@ typedef struct {
  * @param s (LstmGates*)
  * @return (void)
  */
-static void lstm_gates(const float* gates, const float* c_prev, size_t H, size_t n, LstmGates* s) {
+CML_SIMD_CLONES static void lstm_gates(const float* gates, const float* c_prev, size_t H, size_t n,
+                                       LstmGates* s) {
     simd_sigmoid_f32(gates, s->i, n);
     simd_sigmoid_f32(gates + H, s->f, n);
     simd_tanh_f32(gates + 2 * H, s->g, n);
@@ -3940,8 +4136,8 @@ static void lstm_gates(const float* gates, const float* c_prev, size_t H, size_t
  * @param hi (size_t)
  * @return (void)
  */
-static void composite_f32(struct IRNode* node, const float* const* in, float* out_f, size_t lo,
-                          size_t hi) {
+CML_SIMD_CLONES static void composite_f32(struct IRNode* node, const float* const* in, float* out_f,
+                                          size_t lo, size_t hi) {
     const Tensor* out = node->output;
     switch (node->type) {
     case UOP_GRU_CELL: {
@@ -4121,17 +4317,23 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
     case UOP_SOFTMAX: {
         const float* x = in[0];
         int D          = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
-        for (size_t r = lo; r < hi; r++) {
-            const float* xr = x + r * D;
-            float* yr       = out_f + r * D;
-            float m         = softmax_row_max(xr, D);
-            exp_shifted(xr, yr, (size_t)D, m);
-            float s = 0.0f;
-            for (int j = 0; j < D; j++)
-                s += yr[j];
-            float inv = (s > 0.0f) ? 1.0f / s : 0.0f;
-            for (int j = 0; j < D; j++)
-                yr[j] *= inv;
+        for (size_t r = lo, rows; r < hi; r += rows) {
+            float* y = out_f + r * D;
+            float sum[NORM_LANES];
+            rows = D <= SOFTMAX_LANES_MAX && hi - r >= NORM_LANES ? NORM_LANES : 1;
+            for (size_t k = 0; k < rows; k++) {
+                const float* xr = x + (r + k) * D;
+                exp_shifted(xr, y + k * D, (size_t)D, softmax_row_max(xr, D));
+            }
+            if (rows == NORM_LANES)
+                rows_sum(y, (size_t)D, NORM_LANES, NULL, sum);
+            else
+                rows_sum(y, (size_t)D, 1, NULL, sum);
+            for (size_t k = 0; k < rows; k++, y += D) {
+                float inv = sum[k] > 0.0f ? 1.0f / sum[k] : 0.0f;
+                for (int j = 0; j < D; j++)
+                    y[j] *= inv;
+            }
         }
         break;
     }
@@ -4362,13 +4564,6 @@ static void fold_task(void* data, size_t start, size_t end) {
                 out[k] += in[k];
     }
 }
-
-typedef struct {
-    const float *src, *w, *bias;
-    float* dst;
-    int in[3], pos[3], k[3], s[3], p[3], d[3];
-    size_t batch, groups, ic, oc, in_size, positions, taps, chunk;
-} ConvJob;
 
 typedef struct {
     int at[SIMD_PANEL][3], lo[3], hi[3];

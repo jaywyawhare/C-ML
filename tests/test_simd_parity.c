@@ -264,6 +264,97 @@ static void check_libm_bits(const char* name, unary_simd_fn simd, unary_ref_fn r
     tests_passed += failures == 0;
 }
 
+static float pow_exponent;
+
+/**
+ * Raise a buffer to the shared exponent pow_exponent.
+ * @param in (const float*)
+ * @param out (float*)
+ * @param n (size_t)
+ * @return (void)
+ */
+static void pow_simd(const float* in, float* out, size_t n) {
+    float e[1024];
+    for (size_t i = 0; i < n; i++)
+        e[i] = pow_exponent;
+    simd_pow_f32(in, e, out, n);
+}
+
+static float pow_ref(float x) { return powf(x, pow_exponent); }
+
+/**
+ * Check LOGSUMEXP over either axis of a matrix has the bits of its plain double evaluation.
+ * @param rows (int)
+ * @param cols (int)
+ * @param scale (float)
+ * @return (void)
+ */
+static void check_logsumexp_bits(int rows, int cols, float scale) {
+    float* in    = malloc(sizeof(float) * (size_t)rows * (size_t)cols);
+    int failures = 0;
+    tests_run++;
+    for (int i = 0; i < rows * cols; i++)
+        in[i] = i % 1013 == 7 ? -INFINITY : randf(-scale, scale);
+    in[rows * cols / 2] = rows > 40 ? INFINITY : in[0];
+    for (int dim = 0; dim < 2; dim++) {
+        Tensor* x       = f32_mat(in, rows, cols);
+        ReduceParams rp = {&dim, 1, false};
+        Tensor* y       = uop_logsumexp(x, &rp);
+        tensor_ensure_executed(y);
+        int len = dim ? cols : rows, stride = dim ? 1 : cols, step = dim ? cols : 1;
+        for (int l = 0; l < (dim ? rows : cols); l++) {
+            const float* lane = in + l * step;
+            double top = lane[0], sum = 0.0;
+            for (int i = 1; i < len; i++)
+                top = lane[i * stride] > top ? lane[i * stride] : top;
+            for (int i = 0; i < len; i++)
+                sum += exp(lane[i * stride] - top);
+            float ref = (float)(isinf(top) ? top : top + log(sum));
+            failures += memcmp(&ref, (float*)y->data + l, sizeof(ref)) != 0;
+        }
+        tensor_free(y);
+        tensor_free(x);
+    }
+    printf("  logsumexp  %dx%d %s (%d mismatches)\n", rows, cols, failures ? "FAIL" : "ok",
+           failures);
+    tests_passed += failures == 0;
+    free(in);
+}
+
+/**
+ * Check that where both operands are NaN the first one's bits win at every position.
+ * @param name (const char*)
+ * @param op (binary_op_fn)
+ * @return (void)
+ */
+static void check_first_nan(const char* name, binary_op_fn op) {
+    const uint32_t first = 0x7fc00001u, second = 0xffc00002u;
+    int failures = 0;
+    tests_run++;
+    for (int si = 0; si < N_SIZES; si++) {
+        int n    = SIZES[si];
+        float* a = malloc(sizeof(float) * (size_t)n);
+        float* b = malloc(sizeof(float) * (size_t)n);
+        for (int i = 0; i < n; i++) {
+            memcpy(&a[i], &first, sizeof(first));
+            memcpy(&b[i], &second, sizeof(second));
+        }
+        Tensor* x = f32_vec(a, n);
+        Tensor* y = f32_vec(b, n);
+        Tensor* z = op(x, y);
+        tensor_ensure_executed(z);
+        for (int i = 0; i < n; i++)
+            failures += memcmp((float*)z->data + i, &first, sizeof(first)) != 0;
+        tensor_free(z);
+        tensor_free(y);
+        tensor_free(x);
+        free(a);
+        free(b);
+    }
+    printf("  first NaN  %s %s (%d mismatches)\n", name, failures ? "FAIL" : "ok", failures);
+    tests_passed += failures == 0;
+}
+
 int main(void) {
     printf("=== SIMD / shape-specialized JIT parity ===\n");
 
@@ -288,7 +379,18 @@ int main(void) {
     check_libm_bits("exp", simd_libm_exp_f32, expf);
     check_libm_bits("log", simd_log_f32, logf);
     check_libm_bits("sin", simd_sin_f32, sinf);
+    check_libm_bits("cos", simd_cos_f32, cosf);
     check_libm_bits("tanh", simd_tanh_f32, tanhf);
+    static const float exponents[] = {2.0f, 3.0f, 4.0f, 0.5f, -0.5f, -1.0f, -2.0f, -3.0f, 2.5f};
+    for (size_t i = 0; i < sizeof(exponents) / sizeof(exponents[0]); i++) {
+        pow_exponent = exponents[i];
+        check_libm_bits("pow", pow_simd, pow_ref);
+    }
+    check_logsumexp_bits(37, 1031, 3.0f);
+    check_logsumexp_bits(301, 67, 40.0f);
+    check_logsumexp_bits(3, 5, 1.0f);
+    check_first_nan("add", uop_add);
+    check_first_nan("mul", uop_mul);
     check_libm_bits("sigmoid", simd_sigmoid_f32, r_sig);
 
     printf("Binary:\n");
