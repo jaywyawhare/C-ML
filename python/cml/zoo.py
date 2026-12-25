@@ -1,7 +1,7 @@
 """Pre-built model architectures."""
 
 from cml.core import _get_lib, DEVICE_CPU, DTYPE_FLOAT32
-from cml.nn import Sequential, Linear, ReLU, Sigmoid, BatchNorm2d, LayerNorm, Conv2d, MaxPool2d, AvgPool2d, Dropout
+from cml.nn import Sequential, Flatten, Linear, ReLU, Sigmoid, BatchNorm2d, LayerNorm, Conv2d, MaxPool2d, AvgPool2d, Dropout
 
 MLP_MNIST = 0
 MLP_CIFAR10 = 1
@@ -149,6 +149,7 @@ def _build_resnet(layers, num_classes, pretrained, name, dtype, device):
             model.add(ReLU())
 
     model.add(AvgPool2d(kernel_size=7))
+    model.add(Flatten())
     model.add(Linear(512, num_classes, dtype=dtype, device=device))
 
     if pretrained:
@@ -173,6 +174,7 @@ def _build_vgg(cfg, num_classes, pretrained, name, dtype, device):
             model.add(ReLU())
             in_channels = v
 
+    model.add(Flatten())
     model.add(Linear(512 * 7 * 7, 4096, dtype=dtype, device=device))
     model.add(ReLU())
     model.add(Dropout(0.5))

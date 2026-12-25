@@ -44,6 +44,23 @@ def test_distributed_api():
     print("PASS: Distributed API structure verified")
 
 
+def test_resnet18_forward():
+    """The pooled features are flattened before the classifier."""
+    from cml import zoo
+    model = zoo.resnet18(num_classes=10)
+    model.eval()
+    assert model(cml.randn([2, 3, 224, 224])).numpy().shape == (2, 10)
+
+
+def test_vgg_flattens_before_classifier(monkeypatch):
+    """The first linear layer of a VGG follows a Flatten."""
+    from cml import zoo
+    monkeypatch.setattr(zoo, "Linear", lambda *a, **k: cml.nn.Linear(1, 1))
+    model = zoo.vgg11()
+    kinds = [type(layer).__name__ for layer in model.layers]
+    assert kinds[kinds.index("Linear") - 1] == "Flatten"
+
+
 if __name__ == "__main__":
     test_mlp_mnist_creation()
     test_distributed_api()
