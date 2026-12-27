@@ -126,37 +126,13 @@ Status as of December 2026:
 
 ## Architecture
 
-```mermaid
----
-config:
-  flowchart:
-    wrappingWidth: 640
-    nodeSpacing: 24
-    rankSpacing: 28
----
-flowchart TB
-    user["<b>Your code</b><br/>C or Python"]
-    api["<b>Public API</b><br/>layers · optimizers · losses · LLM ops · serving"]
-    autograd["<b>Autograd</b><br/>dynamic graphs · checkpointing · distributed"]
-    ops["<b>Tensor ops</b><br/>broadcasting · SIMD · BLAS"]
-    subgraph compiler["Compiler"]
-        direction LR
-        ir["IR"] --> sched["schedule"] --> lin["linearize"] --> cg["codegen<br/>C · PTX · SPIR-V · WGSL · MSL"] --> cache["kernel cache"]
-    end
-    drivers["<b>Runtime & drivers</b><br/>LLVM JIT · HCQ · NV (RM ioctl) · AM (KFD) · TLSF · pools"]
-    hw["<b>Hardware</b><br/>CPU · CUDA · ROCm · Vulkan · Metal · WebGPU · OpenCL · Adreno · Hexagon"]
-
-    user --> api --> autograd --> ops --> compiler --> drivers --> hw
-
-    classDef layer fill:#F8F2E7,stroke:#201C19,stroke-width:1.5px,color:#201C19
-    classDef step fill:#F8F2E7,stroke:#BB5015,stroke-width:1.5px,color:#201C19
-    classDef edge fill:#201C19,stroke:#BB5015,stroke-width:1.5px,color:#F8F2E7
-    class api,autograd,ops,drivers layer
-    class ir,sched,lin,cg,cache step
-    class user,hw edge
-    style compiler fill:transparent,stroke:#BB5015,stroke-width:1.5px,stroke-dasharray:4 3,color:#BB5015
-    linkStyle default stroke:#BB5015,stroke-width:1.5px
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/cml-architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/cml-architecture-light.svg">
+    <img alt="C-ML architecture: your code, public API, autograd, tensor ops, compiler (IR, schedule, linearize, codegen, kernel cache), runtime and drivers, hardware" src="docs/cml-architecture-light.svg" width="800">
+  </picture>
+</p>
 
 ## Documentation
 

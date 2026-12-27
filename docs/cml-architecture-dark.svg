@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 698" width="800" height="698" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" text-anchor="middle"><title>C-ML architecture</title>
+<rect x="290.0" y="2" width="220" height="64" rx="6" fill="#F8F2E7" stroke="#E0702F" stroke-width="1.5"/>
+<text x="400" y="29" font-size="18" font-weight="700" fill="#201C19">Your code</text>
+<text x="400" y="51" font-size="16" font-weight="400" fill="#5E544C">C or Python</text>
+<path d="M400,69 V83" stroke="#E0702F" stroke-width="2"/><path d="M394,82 h12 l-6,9 z" fill="#E0702F"/>
+<rect x="160.0" y="94" width="480" height="64" rx="6" fill="#2A2420" stroke="#6B5F55" stroke-width="1.5"/>
+<text x="400" y="121" font-size="18" font-weight="700" fill="#F8F2E7">Public API</text>
+<text x="400" y="143" font-size="16" font-weight="400" fill="#CFC3B0">layers · optimizers · losses · LLM ops · serving</text>
+<path d="M400,161 V175" stroke="#E0702F" stroke-width="2"/><path d="M394,174 h12 l-6,9 z" fill="#E0702F"/>
+<rect x="160.0" y="186" width="480" height="64" rx="6" fill="#2A2420" stroke="#6B5F55" stroke-width="1.5"/>
+<text x="400" y="213" font-size="18" font-weight="700" fill="#F8F2E7">Autograd</text>
+<text x="400" y="235" font-size="16" font-weight="400" fill="#CFC3B0">dynamic graphs · checkpointing · distributed</text>
+<path d="M400,253 V267" stroke="#E0702F" stroke-width="2"/><path d="M394,266 h12 l-6,9 z" fill="#E0702F"/>
+<rect x="160.0" y="278" width="480" height="64" rx="6" fill="#2A2420" stroke="#6B5F55" stroke-width="1.5"/>
+<text x="400" y="305" font-size="18" font-weight="700" fill="#F8F2E7">Tensor ops</text>
+<text x="400" y="327" font-size="16" font-weight="400" fill="#CFC3B0">broadcasting · SIMD · BLAS</text>
+<path d="M400,345 V359" stroke="#E0702F" stroke-width="2"/><path d="M394,358 h12 l-6,9 z" fill="#E0702F"/>
+<rect x="2" y="370" width="796" height="142" rx="6" fill="none" stroke="#E0702F" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="400" y="398" font-size="18" font-weight="700" fill="#E0702F">Compiler</text>
+<rect x="20" y="414" width="84" height="44" rx="6" fill="#2A2420" stroke="#E0702F" stroke-width="1.5"/>
+<text x="62.0" y="442" font-size="16" font-weight="400" fill="#F8F2E7">IR</text>
+<path d="M108,436 H127" stroke="#E0702F" stroke-width="2"/><path d="M126,430 v12 l9,-6 z" fill="#E0702F"/>
+<rect x="139" y="414" width="130" height="44" rx="6" fill="#2A2420" stroke="#E0702F" stroke-width="1.5"/>
+<text x="204.0" y="442" font-size="16" font-weight="400" fill="#F8F2E7">schedule</text>
+<path d="M273,436 H292" stroke="#E0702F" stroke-width="2"/><path d="M291,430 v12 l9,-6 z" fill="#E0702F"/>
+<rect x="304" y="414" width="130" height="44" rx="6" fill="#2A2420" stroke="#E0702F" stroke-width="1.5"/>
+<text x="369.0" y="442" font-size="16" font-weight="400" fill="#F8F2E7">linearize</text>
+<path d="M438,436 H457" stroke="#E0702F" stroke-width="2"/><path d="M456,430 v12 l9,-6 z" fill="#E0702F"/>
+<rect x="469" y="414" width="130" height="44" rx="6" fill="#2A2420" stroke="#E0702F" stroke-width="1.5"/>
+<text x="534.0" y="442" font-size="16" font-weight="400" fill="#F8F2E7">codegen</text>
+<path d="M603,436 H622" stroke="#E0702F" stroke-width="2"/><path d="M621,430 v12 l9,-6 z" fill="#E0702F"/>
+<rect x="634" y="414" width="146" height="44" rx="6" fill="#2A2420" stroke="#E0702F" stroke-width="1.5"/>
+<text x="707.0" y="442" font-size="16" font-weight="400" fill="#F8F2E7">kernel cache</text>
+<text x="400" y="488" font-size="16" font-weight="400" fill="#E0702F">generates C · PTX · SPIR-V · WGSL · MSL</text>
+<path d="M400,515 V529" stroke="#E0702F" stroke-width="2"/><path d="M394,528 h12 l-6,9 z" fill="#E0702F"/>
+<rect x="120.0" y="540" width="560" height="64" rx="6" fill="#2A2420" stroke="#6B5F55" stroke-width="1.5"/>
+<text x="400" y="567" font-size="18" font-weight="700" fill="#F8F2E7">Runtime &amp; drivers</text>
+<text x="400" y="589" font-size="16" font-weight="400" fill="#CFC3B0">LLVM JIT · HCQ · NV (RM ioctl) · AM (KFD) · TLSF · pools</text>
+<path d="M400,607 V621" stroke="#E0702F" stroke-width="2"/><path d="M394,620 h12 l-6,9 z" fill="#E0702F"/>
+<rect x="70.0" y="632" width="660" height="64" rx="6" fill="#F8F2E7" stroke="#E0702F" stroke-width="1.5"/>
+<text x="400" y="659" font-size="18" font-weight="700" fill="#201C19">Hardware</text>
+<text x="400" y="681" font-size="16" font-weight="400" fill="#5E544C">CPU · CUDA · ROCm · Vulkan · Metal · WebGPU · OpenCL · Adreno · Hexagon</text>
+</svg>
