@@ -67,29 +67,15 @@ jobs:
           printf '[build]\ncompiler=mingw32\n[build_ext]\ncompiler=mingw32\n' \
             > "$USERPROFILE/pydistutils.cfg"
           python -m build --wheel --outdir dist python/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel-${{ matrix.os }}
-          path: dist/*.whl
-
-  test-install:
-    needs: [wheels]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON((github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
-          && '["ubuntu-latest", "macos-latest"]'
-          || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with: { name: 'wheel-${{ matrix.os }}', path: dist }
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
       - name: Install and smoke-test
+        if: runner.os != 'Windows'
         run: |
           pip install dist/*.whl numpy pytest cffi
           python -c "import cml; cml.init(); import numpy as np; \
             t = cml.Tensor(np.arange(6, dtype=np.float32).reshape(2,3)); \
             assert np.allclose(t.numpy(), np.arange(6, dtype=np.float32).reshape(2,3)); \
             print('smoke OK')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
