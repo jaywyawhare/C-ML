@@ -595,8 +595,12 @@ static void test_fused_compile_policy(void) {
 #endif
 }
 
-/** Verify native and mixed fused dtypes against the interpreter. @return void */
-static void test_fused_dtypes(void) {
+/**
+ * Verify every fused op on each native dtype against the interpreter.
+ * @param mixed (int) - 0 for one dtype, 1 for a float64 operand, 2 for a float32 output as well
+ * @return (void)
+ */
+static void test_fused_dtypes(int mixed) {
 #ifdef CML_HAS_LLVM_BACKEND
     UOpType ops[] = {UOP_ADD,     UOP_SUB,   UOP_MUL,   UOP_DIV,   UOP_POW,   UOP_MAX,
                      UOP_MINIMUM, UOP_CMPLT, UOP_CMPLE, UOP_CMPGT, UOP_CMPGE, UOP_CMPEQ,
@@ -616,44 +620,44 @@ static void test_fused_dtypes(void) {
     Tensor* inputs[]   = {&x, &y};
     struct IRNode node = fused_node(&fp, inputs, &out);
     for (size_t dt = 0; dt < sizeof(native_dtypes) / sizeof(native_dtypes[0]); dt++) {
-        for (int mixed = 0; mixed < 3; mixed++) {
-            x.dtype   = native_dtypes[dt];
-            y.dtype   = mixed ? DTYPE_FLOAT64 : native_dtypes[dt];
-            out.dtype = got.dtype = mixed == 2 ? DTYPE_FLOAT32 : native_dtypes[dt];
+        x.dtype   = native_dtypes[dt];
+        y.dtype   = mixed ? DTYPE_FLOAT64 : native_dtypes[dt];
+        out.dtype = got.dtype = mixed == 2 ? DTYPE_FLOAT32 : native_dtypes[dt];
+        for (int i = 0; i < N; i++)
+            cml_store_f64(a, i, x.dtype, (i % 5) + 1);
+        for (int i = 0; i < 3; i++)
+            cml_store_f64(b, i, y.dtype, mixed ? i + 1.0000000000000002 : i + 1);
+        if (dt == 1 && mixed == 0) {
+            uint64_t special[] = {0,
+                                  UINT64_C(0x8000000000000000),
+                                  1,
+                                  UINT64_C(0x0010000000000000),
+                                  UINT64_C(0x3ff0000000000001),
+                                  UINT64_C(0x7fefffffffffffff),
+                                  UINT64_C(0x7ff0000000000000),
+                                  UINT64_C(0xfff0000000000000),
+                                  UINT64_C(0x7ff8123456789abc),
+                                  UINT64_C(0xfff8abcdef012345)};
             for (int i = 0; i < N; i++)
-                cml_store_f64(a, i, x.dtype, (i % 5) + 1);
-            for (int i = 0; i < 3; i++)
-                cml_store_f64(b, i, y.dtype, mixed ? i + 1.0000000000000002 : i + 1);
-            if (dt == 1 && mixed == 0) {
-                uint64_t special[] = {0,
-                                      UINT64_C(0x8000000000000000),
-                                      1,
-                                      UINT64_C(0x0010000000000000),
-                                      UINT64_C(0x3ff0000000000001),
-                                      UINT64_C(0x7fefffffffffffff),
-                                      UINT64_C(0x7ff0000000000000),
-                                      UINT64_C(0xfff0000000000000),
-                                      UINT64_C(0x7ff8123456789abc),
-                                      UINT64_C(0xfff8abcdef012345)};
-                for (int i = 0; i < N; i++)
-                    a[i] = special[i % 10];
-                b[0] = special[8];
-                b[1] = special[9];
-                b[2] = 0;
-            }
-            for (size_t k = 0; k <= sizeof(ops) / sizeof(ops[0]); k++) {
-                size_t count = sizeof(ops) / sizeof(ops[0]);
-                if (dt == 0 && mixed == 0 && k >= 23 && k < count)
-                    continue;
-                chain[0]     = k < count ? ops[k] : UOP_MUL;
-                fp.num_steps = k < count ? 1 : 2;
-                br[0] = ((k >= 13 && k < 22) || (k >= 24 && k < count)) ? FUSED_UNUSED_REF : 1;
-                cr[0] = chain[0] == UOP_WHERE ? 0 : FUSED_UNUSED_REF;
-                REQUIRE(cpu_execute_node(&node) == 0);
-                check_kernel_bits(&node, &got, N * cml_dtype_size(out.dtype));
-            }
+                a[i] = special[i % 10];
+            b[0] = special[8];
+            b[1] = special[9];
+            b[2] = 0;
+        }
+        for (size_t k = 0; k <= sizeof(ops) / sizeof(ops[0]); k++) {
+            size_t count = sizeof(ops) / sizeof(ops[0]);
+            if (dt == 0 && mixed == 0 && k >= 23 && k < count)
+                continue;
+            chain[0]     = k < count ? ops[k] : UOP_MUL;
+            fp.num_steps = k < count ? 1 : 2;
+            br[0]        = ((k >= 13 && k < 22) || (k >= 24 && k < count)) ? FUSED_UNUSED_REF : 1;
+            cr[0]        = chain[0] == UOP_WHERE ? 0 : FUSED_UNUSED_REF;
+            REQUIRE(cpu_execute_node(&node) == 0);
+            check_kernel_bits(&node, &got, N * cml_dtype_size(out.dtype));
         }
     }
+#else
+    (void)mixed;
 #endif
 }
 
@@ -1240,7 +1244,13 @@ static void test_movement_ops(void) {
     }
 }
 
-int main(void) {
+/**
+ * Run one part of the suite, or all of it without an argument.
+ * @param argc (int)
+ * @param argv (char**) - part number 0 to 5
+ * @return (int)
+ */
+int main(int argc, char** argv) {
 #ifndef CML_HAS_LLVM_BACKEND
     printf("SKIP: AOT compilation needs the LLVM backend (built without it)\n");
     return 0;
@@ -1250,27 +1260,34 @@ int main(void) {
         return 1;
     }
 
-    test_fused_bits();
-    test_fused_compile_policy();
-    test_fused_dtypes();
-    test_fused_idiv();
-    test_fused_f32_sweep();
-    test_fused_fill();
-    test_fused_packed_floats();
-    test_fused_aliasing();
-    test_fused_typed_index();
-    test_matmul_relu();
-    test_elementwise_chain();
-    test_reductions();
-    test_integral_constant();
-    test_nan_through_aot();
-    test_nan_constant_bits();
-    test_expand_broadcast();
-    test_movement_ops();
-    test_multidim_reduce();
-    test_module_weights();
-    test_row_broadcast();
-    test_runtime_forward_shape();
+    int part = argc > 1 ? atoi(argv[1]) : -1;
+    for (int mixed = 0; mixed < 3; mixed++)
+        if (part < 0 || part == mixed)
+            test_fused_dtypes(mixed);
+    if (part < 0 || part == 3)
+        test_fused_bits();
+    if (part < 0 || part == 4)
+        test_fused_idiv();
+    if (part < 0 || part == 5) {
+        test_fused_compile_policy();
+        test_fused_f32_sweep();
+        test_fused_fill();
+        test_fused_packed_floats();
+        test_fused_aliasing();
+        test_fused_typed_index();
+        test_matmul_relu();
+        test_elementwise_chain();
+        test_reductions();
+        test_integral_constant();
+        test_nan_through_aot();
+        test_nan_constant_bits();
+        test_expand_broadcast();
+        test_movement_ops();
+        test_multidim_reduce();
+        test_module_weights();
+        test_row_broadcast();
+        test_runtime_forward_shape();
+    }
 
     return TEST_SUMMARY();
 }

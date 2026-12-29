@@ -753,11 +753,18 @@ if(BUILD_TESTS)
         add_executable(${test_name} ${test_source})
         target_link_libraries(${test_name} cml_static)
         cml_link_all(${test_name})
-        add_test(NAME ${test_name} COMMAND ${test_name})
+        if(test_name STREQUAL "test_aot_roundtrip")
+            foreach(part RANGE 5)
+                add_test(NAME ${test_name}_${part} COMMAND ${test_name} ${part})
+            endforeach()
+        else()
+            add_test(NAME ${test_name} COMMAND ${test_name})
+        endif()
     endforeach()
 
-    foreach(slow_test test_zoo_models test_retinanet_fpn test_aot_roundtrip test_graph_fuzz test_grad_sweep
-            test_st_fuse_property test_convergence test_vision_zoo)
+    foreach(slow_test test_aot_roundtrip_0 test_aot_roundtrip_1 test_aot_roundtrip_2 test_aot_roundtrip_3
+            test_aot_roundtrip_4 test_aot_roundtrip_5 test_zoo_models test_retinanet_fpn test_graph_fuzz
+            test_grad_sweep test_st_fuse_property test_convergence test_vision_zoo)
         if(TEST ${slow_test})
             set_tests_properties(${slow_test} PROPERTIES COST 100)
         endif()
@@ -803,15 +810,9 @@ if(BUILD_TESTS)
 
     if(ENABLE_SANITIZERS)
         set(CML_LSAN_SUPP "${CMAKE_SOURCE_DIR}/cmake/lsan_suppressions.txt")
-        foreach(test_source ${TEST_SOURCES})
-            get_filename_component(test_name ${test_source} NAME_WE)
-            set_tests_properties(${test_name} PROPERTIES
-                ENVIRONMENT "LSAN_OPTIONS=suppressions=${CML_LSAN_SUPP}:print_suppressions=0")
-        endforeach()
-        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-            set_tests_properties(test_nv_mock test_am_mock PROPERTIES
-                ENVIRONMENT "LSAN_OPTIONS=suppressions=${CML_LSAN_SUPP}:print_suppressions=0")
-        endif()
+        get_property(CML_TESTS DIRECTORY PROPERTY TESTS)
+        set_property(TEST ${CML_TESTS} APPEND PROPERTY
+            ENVIRONMENT "LSAN_OPTIONS=suppressions=${CML_LSAN_SUPP}:print_suppressions=0")
     endif()
 endif()
 
