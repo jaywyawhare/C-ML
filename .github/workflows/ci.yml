@@ -45,6 +45,9 @@ jobs:
           key: ${{ runner.os }}-${{ matrix.compiler }}-${{ matrix.build_type }}
           max-size: 500M
 
+      - name: Put clang's lld on PATH for gcc
+        run: sudo ln -sf "$(clang -print-prog-name=ld.lld)" /usr/local/bin/ld.lld
+
       - name: Configure CMake
         run: |
           cmake -B build \
@@ -53,6 +56,7 @@ jobs:
             -DBUILD_EXAMPLES=OFF \
             -DCML_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER=${{ matrix.compiler }} \
+            -DCMAKE_LINKER_TYPE=LLD \
             -DCML_NATIVE_OPTIMIZATIONS=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache
 
@@ -73,12 +77,16 @@ jobs:
           key: examples-${{ runner.os }}
           max-size: 500M
 
+      - name: Put clang's lld on PATH for gcc
+        run: sudo ln -sf "$(clang -print-prog-name=ld.lld)" /usr/local/bin/ld.lld
+
       - name: Configure CMake (Release + examples)
         run: |
           cmake -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTS=OFF \
             -DBUILD_EXAMPLES=ON \
+            -DCMAKE_LINKER_TYPE=LLD \
             -DCML_NATIVE_OPTIMIZATIONS=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache
 
