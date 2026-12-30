@@ -66,6 +66,33 @@ static int test_eigh(void) {
     return ok;
 }
 
+static int test_svd_wide(void) {
+    float a[]   = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    Tensor* A   = cml_tensor_2d(a, 2, 5);
+    SVDResult r = cml_svd(A);
+    int ok      = r.U && r.S && r.Vt;
+    if (ok) {
+        tensor_ensure_executed(r.U);
+        tensor_ensure_executed(r.S);
+        tensor_ensure_executed(r.Vt);
+        ok = r.U->shape[0] == 2 && r.U->shape[1] == 2 && r.S->numel == 2 && r.Vt->shape[0] == 2 &&
+             r.Vt->shape[1] == 5;
+    }
+    for (int i = 0; ok && i < 2; i++)
+        for (int j = 0; j < 5 && ok; j++) {
+            float val = 0.0f;
+            for (int k = 0; k < 2; k++)
+                val += tensor_get_float(r.U, i * 2 + k) * tensor_get_float(r.S, k) *
+                       tensor_get_float(r.Vt, k * 5 + j);
+            ok = fabsf(val - a[i * 5 + j]) < 1e-4f;
+        }
+    tensor_free(A);
+    tensor_free(r.U);
+    tensor_free(r.S);
+    tensor_free(r.Vt);
+    return ok;
+}
+
 int main(void) {
     cml_init();
     printf("=== linalg: norm, rank, pinv, eigh ===\n");
@@ -74,6 +101,7 @@ int main(void) {
     TEST(pinv_square);
     TEST(pinv_tall);
     TEST(eigh);
+    TEST(svd_wide);
     cml_cleanup();
     return TEST_SUMMARY();
 }

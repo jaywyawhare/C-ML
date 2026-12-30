@@ -639,7 +639,69 @@ static double gap_inverse(double a, double b) { return a == b ? 0.0 : 1.0 / (b -
  * @param V (double*)
  * @return (bool)
  */
+static bool host_svd_core(const double* a, int m, int n, double* U, double* S, double* V);
+
+/**
+ * Sign of column `j` of a row-major [rows, k] factor, matching leading_sign on a packed vector.
+ * @param V (const double*)
+ * @param rows (int)
+ * @param k (int)
+ * @param j (int)
+ * @return (double)
+ */
+static double leading_sign_col(const double* V, int rows, int k, int j) {
+    double top = 0.0;
+    for (int i = 0; i < rows; i++) {
+        double v = V[(size_t)i * (size_t)k + (size_t)j];
+        if (fabs(v) > fabs(top) * (1.0 + 1e-6))
+            top = v;
+    }
+    return top < 0.0 ? -1.0 : 1.0;
+}
+
+/**
+ * Reduced SVD; wide matrices run Jacobi on the transpose so the iteration is over min(m, n).
+ * @param a (const double*)
+ * @param m (int)
+ * @param n (int)
+ * @param U (double*)
+ * @param S (double*)
+ * @param V (double*)
+ * @return (bool)
+ */
 static bool host_svd(const double* a, int m, int n, double* U, double* S, double* V) {
+    if (m < n) {
+        int k      = m;
+        double* at = cml_malloc((size_t)n * (size_t)m * sizeof(double));
+        double* Ut = cml_malloc((size_t)n * (size_t)k * sizeof(double));
+        double* Vt = cml_malloc((size_t)m * (size_t)k * sizeof(double));
+        bool ok    = at && Ut && Vt;
+        for (int i = 0; ok && i < m; i++)
+            for (int j = 0; j < n; j++)
+                at[(size_t)j * (size_t)m + (size_t)i] = a[(size_t)i * (size_t)n + (size_t)j];
+        ok = ok && host_svd_core(at, n, m, Ut, S, Vt);
+        if (ok) {
+            memcpy(U, Vt, (size_t)m * (size_t)k * sizeof(double));
+            memcpy(V, Ut, (size_t)n * (size_t)k * sizeof(double));
+            for (int j = 0; j < k; j++) {
+                double sign = leading_sign_col(V, n, k, j);
+                if (sign < 0.0) {
+                    for (int i = 0; i < m; i++)
+                        U[(size_t)i * (size_t)k + (size_t)j] *= -1.0;
+                    for (int i = 0; i < n; i++)
+                        V[(size_t)i * (size_t)k + (size_t)j] *= -1.0;
+                }
+            }
+        }
+        cml_free(at);
+        cml_free(Ut);
+        cml_free(Vt);
+        return ok;
+    }
+    return host_svd_core(a, m, n, U, S, V);
+}
+
+static bool host_svd_core(const double* a, int m, int n, double* U, double* S, double* V) {
     int k       = m < n ? m : n;
     double* W   = cml_malloc((size_t)m * n * sizeof(double));
     double* R   = identity(n);
