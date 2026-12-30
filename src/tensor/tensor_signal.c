@@ -883,15 +883,21 @@ int cml_searchsorted(Tensor* sorted, float value, int right) {
     extern int tensor_realize(Tensor*);
     if (tensor_realize(sorted) != 0 || !sorted->data)
         return 0;
-    int n      = sorted->shape[0];
-    float* buf = (float*)cml_malloc((size_t)n * sizeof(float));
-    if (!buf)
-        return 0;
-    for (int i = 0; i < n; i++)
-        buf[i] = tensor_get_float(sorted, i);
-    int idx = searchsorted_buf(buf, n, value, right);
-    cml_free(buf);
-    return idx;
+    int n = sorted->shape[0];
+    if (sorted->dtype == DTYPE_FLOAT32 && tensor_is_contiguous(sorted) &&
+        sorted->storage_offset == 0)
+        return searchsorted_buf((const float*)sorted->data, n, value, right);
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid      = lo + (hi - lo) / 2;
+        float v      = tensor_get_float(sorted, (size_t)mid);
+        int go_right = right ? (v <= value) : (v < value);
+        if (go_right)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
 }
 
 /** Allocate a 1-D window tensor of length N, defaulting to float32/CPU when config is NULL. */

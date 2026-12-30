@@ -1,5 +1,6 @@
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "cml.h"
 #include "tensor/tensor.h"
 #include "test_harness.h"
@@ -35,6 +36,17 @@ static int test_searchsorted(void) {
              cml_searchsorted(S, 5.0f, 1) == 3 && cml_searchsorted(S, 0.0f, 0) == 0 &&
              cml_searchsorted(S, 9.0f, 0) == 4;
     tensor_free(S);
+    float* big = (float*)malloc(100000 * sizeof(float));
+    if (!big)
+        return 0;
+    for (int i = 0; i < 100000; i++)
+        big[i] = (float)i;
+    Tensor* B = cml_tensor_1d(big, 100000);
+    ok        = ok && cml_searchsorted(B, 12345.0f, 0) == 12345 &&
+         cml_searchsorted(B, 12345.5f, 0) == 12346 && cml_searchsorted(B, -1.0f, 0) == 0 &&
+         cml_searchsorted(B, 100000.0f, 0) == 100000;
+    tensor_free(B);
+    free(big);
     return ok;
 }
 
