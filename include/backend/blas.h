@@ -30,6 +30,12 @@ typedef struct CMLBlasContext {
     void (*cblas_dgemm)(int Order, int TransA, int TransB, int M, int N, int K, double alpha,
                         const double* A, int lda, const double* B, int ldb, double beta, double* C,
                         int ldc);
+    void (*cblas_cgemm)(int Order, int TransA, int TransB, int M, int N, int K, const void* alpha,
+                        const void* A, int lda, const void* B, int ldb, const void* beta, void* C,
+                        int ldc);
+    void (*cblas_zgemm)(int Order, int TransA, int TransB, int M, int N, int K, const void* alpha,
+                        const void* A, int lda, const void* B, int ldb, const void* beta, void* C,
+                        int ldc);
     void (*sgemm_)(const char* TransA, const char* TransB, const int* M, const int* N, const int* K,
                    const float* alpha, const float* A, const int* lda, const float* B,
                    const int* ldb, const float* beta, float* C, const int* ldc);
@@ -132,6 +138,50 @@ void cml_blas_sgemm_ld(CMLBlasContext* ctx, const CMLGemm* p);
  */
 int cml_blas_dgemm(CMLBlasContext* ctx, const double* A, const double* B, double* C, int M, int N,
                    int K, double alpha, double beta);
+
+/**
+ * Double-precision GEMM with optional transpose of A and B, row-major.
+ * @param ctx (CMLBlasContext*)
+ * @param A (const double*)
+ * @param B (const double*)
+ * @param C (double*)
+ * @param M (int)
+ * @param N (int)
+ * @param K (int)
+ * @param alpha (double)
+ * @param beta (double)
+ * @param transA (bool)
+ * @param transB (bool)
+ * @return (int) - -1 when no BLAS is available
+ */
+int cml_blas_dgemm_ex(CMLBlasContext* ctx, const double* A, const double* B, double* C, int M,
+                      int N, int K, double alpha, double beta, bool transA, bool transB);
+
+/**
+ * Complex64 GEMM C = A @ B, row-major interleaved [re, im] layout.
+ * @param ctx (CMLBlasContext*)
+ * @param A (const void*)
+ * @param B (const void*)
+ * @param C (void*)
+ * @param M (int)
+ * @param N (int)
+ * @param K (int)
+ * @return (int)
+ */
+int cml_blas_cgemm(CMLBlasContext* ctx, const void* A, const void* B, void* C, int M, int N, int K);
+
+/**
+ * Complex128 GEMM C = A @ B, row-major interleaved [re, im] layout.
+ * @param ctx (CMLBlasContext*)
+ * @param A (const void*)
+ * @param B (const void*)
+ * @param C (void*)
+ * @param M (int)
+ * @param N (int)
+ * @param K (int)
+ * @return (int)
+ */
+int cml_blas_zgemm(CMLBlasContext* ctx, const void* A, const void* B, void* C, int M, int N, int K);
 
 /**
  * y = alpha * A @ x + beta * y

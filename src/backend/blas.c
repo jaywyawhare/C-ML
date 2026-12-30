@@ -127,6 +127,8 @@ static void load_cblas_functions(CMLBlasContext* ctx) {
     ctx->cblas_sdot  = LIB_SYM(ctx->lib_handle, "cblas_sdot");
     ctx->cblas_snrm2 = LIB_SYM(ctx->lib_handle, "cblas_snrm2");
     ctx->cblas_dgemm = LIB_SYM(ctx->lib_handle, "cblas_dgemm");
+    ctx->cblas_cgemm = LIB_SYM(ctx->lib_handle, "cblas_cgemm");
+    ctx->cblas_zgemm = LIB_SYM(ctx->lib_handle, "cblas_zgemm");
 
     if (!ctx->cblas_sgemm)
         ctx->sgemm_ = LIB_SYM(ctx->lib_handle, "sgemm_");
@@ -706,6 +708,109 @@ int cml_blas_dgemm(CMLBlasContext* ctx, const double* A, const double* B, double
                      B, N, beta, C, N);
     product_end();
     return 0;
+}
+
+/**
+ * Double-precision GEMM with optional transpose of A and B, row-major.
+ * @param ctx (CMLBlasContext*)
+ * @param A (const double*)
+ * @param B (const double*)
+ * @param C (double*)
+ * @param M (int)
+ * @param N (int)
+ * @param K (int)
+ * @param alpha (double)
+ * @param beta (double)
+ * @param transA (bool)
+ * @param transB (bool)
+ * @return (int) - -1 when no BLAS is available
+ */
+int cml_blas_dgemm_ex(CMLBlasContext* ctx, const double* A, const double* B, double* C, int M,
+                      int N, int K, double alpha, double beta, bool transA, bool transB) {
+    if (!ctx)
+        ctx = cml_blas_get_context();
+    if (!ctx || !ctx->initialized || !ctx->cblas_dgemm || !A || !B || !C || M <= 0 || N <= 0 ||
+        K <= 0)
+        return -1;
+    product_begin(ctx, (long long)M * N * K);
+    ctx->cblas_dgemm(CML_BLAS_ROW_MAJOR, transA ? CML_BLAS_TRANS : CML_BLAS_NO_TRANS,
+                     transB ? CML_BLAS_TRANS : CML_BLAS_NO_TRANS, M, N, K, alpha, A, transA ? M : K,
+                     B, transB ? K : N, beta, C, N);
+    product_end();
+    return 0;
+}
+
+/**
+ * Complex GEMM through a loaded CBLAS function pointer.
+ * @param ctx (CMLBlasContext*)
+ * @param gemm (void (*)(...))
+ * @param A (const void*)
+ * @param B (const void*)
+ * @param C (void*)
+ * @param M (int)
+ * @param N (int)
+ * @param K (int)
+ * @param elem (int)
+ * @return (int)
+ */
+static int cgemm_run(CMLBlasContext* ctx,
+                     void (*gemm)(int, int, int, int, int, int, const void*, const void*, int,
+                                  const void*, int, const void*, void*, int),
+                     const void* A, const void* B, void* C, int M, int N, int K, int elem) {
+    if (!ctx)
+        ctx = cml_blas_get_context();
+    if (!ctx || !ctx->initialized || !gemm || !A || !B || !C || M <= 0 || N <= 0 || K <= 0)
+        return -1;
+    if (elem == 8) {
+        float alpha[2] = {1.0f, 0.0f}, beta[2] = {0.0f, 0.0f};
+        product_begin(ctx, (long long)M * N * K);
+        gemm(CML_BLAS_ROW_MAJOR, CML_BLAS_NO_TRANS, CML_BLAS_NO_TRANS, M, N, K, alpha, A, K, B, N,
+             beta, C, N);
+        product_end();
+        return 0;
+    }
+    double alpha[2] = {1.0, 0.0}, beta[2] = {0.0, 0.0};
+    product_begin(ctx, (long long)M * N * K);
+    gemm(CML_BLAS_ROW_MAJOR, CML_BLAS_NO_TRANS, CML_BLAS_NO_TRANS, M, N, K, alpha, A, K, B, N, beta,
+         C, N);
+    product_end();
+    return 0;
+}
+
+/**
+ * Complex64 GEMM C = A @ B, row-major interleaved [re, im] layout.
+ * @param ctx (CMLBlasContext*)
+ * @param A (const void*)
+ * @param B (const void*)
+ * @param C (void*)
+ * @param M (int)
+ * @param N (int)
+ * @param K (int)
+ * @return (int)
+ */
+int cml_blas_cgemm(CMLBlasContext* ctx, const void* A, const void* B, void* C, int M, int N,
+                   int K) {
+    if (!ctx)
+        ctx = cml_blas_get_context();
+    return cgemm_run(ctx, ctx ? ctx->cblas_cgemm : NULL, A, B, C, M, N, K, 8);
+}
+
+/**
+ * Complex128 GEMM C = A @ B, row-major interleaved [re, im] layout.
+ * @param ctx (CMLBlasContext*)
+ * @param A (const void*)
+ * @param B (const void*)
+ * @param C (void*)
+ * @param M (int)
+ * @param N (int)
+ * @param K (int)
+ * @return (int)
+ */
+int cml_blas_zgemm(CMLBlasContext* ctx, const void* A, const void* B, void* C, int M, int N,
+                   int K) {
+    if (!ctx)
+        ctx = cml_blas_get_context();
+    return cgemm_run(ctx, ctx ? ctx->cblas_zgemm : NULL, A, B, C, M, N, K, 16);
 }
 
 /**

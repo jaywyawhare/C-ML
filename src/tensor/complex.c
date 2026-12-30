@@ -2,6 +2,7 @@
 #include "tensor/realize.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
+#include "backend/blas.h"
 #include <math.h>
 #include <string.h>
 
@@ -393,6 +394,14 @@ Tensor* cml_complex_matmul(Tensor* a, Tensor* b) {
     if (!out)
         return NULL;
     out->is_executed = true;
+    if (a->dtype == cdtype && b->dtype == cdtype && tensor_is_contiguous(a) &&
+        tensor_is_contiguous(b) && a->storage_offset == 0 && b->storage_offset == 0) {
+        int rc = (cdtype == DTYPE_COMPLEX128)
+                     ? cml_blas_zgemm(NULL, a->data, b->data, out->data, M, N, K)
+                     : cml_blas_cgemm(NULL, a->data, b->data, out->data, M, N, K);
+        if (rc == 0)
+            return out;
+    }
     for (int m = 0; m < M; m++) {
         for (int n = 0; n < N; n++) {
             double accr = 0.0, acci = 0.0;

@@ -1,6 +1,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "cml.h"
 #include "tensor/tensor.h"
 #include "tensor/complex.h"
 #include "test_require.h"
@@ -149,6 +150,29 @@ static int test_complex_matmul(void) {
     tensor_free(a);
     tensor_free(b);
     tensor_free(m);
+
+    int sh8[2]    = {8, 8};
+    Tensor* ones  = cml_ones(sh8, 2, &cfg);
+    Tensor* zeros = cml_zeros(sh8, 2, &cfg);
+    Tensor* eye   = cml_eye(8, &cfg);
+    Tensor* z2    = cml_zeros(sh8, 2, &cfg);
+    tensor_ensure_executed(ones);
+    tensor_ensure_executed(zeros);
+    tensor_ensure_executed(eye);
+    tensor_ensure_executed(z2);
+    Tensor* ca = tensor_complex(ones, zeros);
+    Tensor* cb = tensor_complex(eye, z2);
+    Tensor* cm = cml_complex_matmul(ca, cb);
+    REQUIRE(cm != NULL && cm->numel == 64);
+    REQUIRE(close_to(cre(cm, 0), 1.0f) && close_to(cim(cm, 0), 0.0f));
+    REQUIRE(close_to(cre(cm, 1), 1.0f) && close_to(cre(cm, 8), 1.0f));
+    tensor_free(ones);
+    tensor_free(zeros);
+    tensor_free(eye);
+    tensor_free(z2);
+    tensor_free(ca);
+    tensor_free(cb);
+    tensor_free(cm);
     return 1;
 }
 
