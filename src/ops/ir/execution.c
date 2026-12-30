@@ -5550,11 +5550,41 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             if (a->dtype != out->dtype || b->dtype != out->dtype)
                 return -1;
             CMLBlasContext* dctx = get_blas_context();
-            if (out->dtype == DTYPE_FLOAT64 && batch == 1 && !a_stride && !b_stride && dctx &&
-                dctx->initialized &&
-                cml_blas_dgemm(dctx, (const double*)a->data, (const double*)b->data,
-                               (double*)out->data, M, N, K, 1.0, 0.0) == 0)
-                return mark_executed(node);
+            if (out->dtype == DTYPE_FLOAT64 && dctx && dctx->initialized &&
+                tensor_is_contiguous(a) && tensor_is_contiguous(b) && tensor_is_contiguous(out)) {
+                int ok = 1;
+                for (int bt = 0; ok && bt < batch; bt++) {
+                    const double* ap = (const double*)a->data + (size_t)bt * a_stride;
+                    const double* bp = (const double*)b->data + (size_t)bt * b_stride;
+                    double* cp       = (double*)out->data + (size_t)bt * (size_t)M * (size_t)N;
+                    ok               = cml_blas_dgemm(dctx, ap, bp, cp, M, N, K, 1.0, 0.0) == 0;
+                }
+                if (ok)
+                    return mark_executed(node);
+            }
+            if ((out->dtype == DTYPE_FLOAT16 || out->dtype == DTYPE_BFLOAT16) && dctx &&
+                dctx->initialized && tensor_is_contiguous(a) && tensor_is_contiguous(b) &&
+                tensor_is_contiguous(out)) {
+                float* af = (float*)cml_malloc(a->numel * sizeof(float));
+                float* bf = (float*)cml_malloc(b->numel * sizeof(float));
+                float* cf = (float*)cml_malloc(out->numel * sizeof(float));
+                int ok    = af && bf && cf &&
+                         cml_cast_buffer(a->data, a->dtype, af, DTYPE_FLOAT32, a->numel) == 0 &&
+                         cml_cast_buffer(b->data, b->dtype, bf, DTYPE_FLOAT32, b->numel) == 0;
+                for (int bt = 0; ok && bt < batch; bt++) {
+                    const float* ap = af + (size_t)bt * a_stride;
+                    const float* bp = bf + (size_t)bt * b_stride;
+                    float* cp       = cf + (size_t)bt * (size_t)M * (size_t)N;
+                    ok              = cml_blas_sgemm(dctx, ap, bp, cp, M, N, K, 1.0f, 0.0f) == 0;
+                }
+                if (ok)
+                    ok = cml_cast_buffer(cf, DTYPE_FLOAT32, out->data, out->dtype, out->numel) == 0;
+                cml_free(af);
+                cml_free(bf);
+                cml_free(cf);
+                if (ok)
+                    return mark_executed(node);
+            }
 
             if (cpu_matmul_generic(a->data, b->data, out->data, batch, a_stride, b_stride, M, K, N,
                                    out->dtype) == 0)
@@ -5944,6 +5974,93 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         if (K <= 0 || weight_t->shape[1] != K)
             return -1;
         size_t total_rows = input_t->numel / (size_t)K;
+
+        if (out->dtype != DTYPE_FLOAT32) {
+            Tensor* bias_t = (node->num_inputs >= 3) ? node->inputs[2] : NULL;
+            DType cdt      = (out->dtype == DTYPE_FLOAT64 || input_t->dtype == DTYPE_FLOAT64 ||
+                         weight_t->dtype == DTYPE_FLOAT64)
+                                 ? DTYPE_FLOAT64
+                                 : DTYPE_FLOAT32;
+            void* xt       = NULL;
+            void* wt       = NULL;
+            void* yt       = NULL;
+            const void* xd = operand_as(input_t, cdt, &xt);
+            const void* wd = operand_as(weight_t, cdt, &wt);
+            int ok         = xd && wd;
+            if (ok && cdt == DTYPE_FLOAT64) {
+                double* yd            = (out->dtype == DTYPE_FLOAT64)
+                                            ? (double*)out->data
+                                            : (double*)cml_malloc(out->numel * sizeof(double));
+                yt                    = (out->dtype == DTYPE_FLOAT64) ? NULL : yd;
+                ok                    = yd != NULL;
+                CMLBlasContext* dblas = get_blas_context();
+                if (ok && dblas && dblas->initialized)
+                    ok = cml_blas_dgemm_ex(dblas, (const double*)xd, (const double*)wd, yd,
+                                           (int)total_rows, N, K, 1.0, 0.0, false, true) == 0;
+                else if (ok) {
+                    const double* x = (const double*)xd;
+                    const double* w = (const double*)wd;
+                    for (size_t m = 0; m < total_rows; m++)
+                        for (int n = 0; n < N; n++) {
+                            double sum = 0.0;
+                            for (int k = 0; k < K; k++)
+                                sum += x[m * (size_t)K + (size_t)k] *
+                                       w[(size_t)n * (size_t)K + (size_t)k];
+                            yd[m * (size_t)N + (size_t)n] = sum;
+                        }
+                }
+                if (ok && bias_t && bias_t->data) {
+                    void* bt         = NULL;
+                    const double* bd = (const double*)operand_as(bias_t, DTYPE_FLOAT64, &bt);
+                    ok               = bd != NULL;
+                    if (ok)
+                        for (size_t m = 0; m < total_rows; m++)
+                            for (int n = 0; n < N; n++)
+                                yd[m * (size_t)N + (size_t)n] += bd[n];
+                    cml_free(bt);
+                }
+                if (ok && out->dtype != DTYPE_FLOAT64)
+                    ok = cml_cast_buffer(yd, DTYPE_FLOAT64, out->data, out->dtype, out->numel) == 0;
+            } else if (ok) {
+                float* yf             = (float*)cml_malloc(out->numel * sizeof(float));
+                yt                    = yf;
+                ok                    = yf != NULL;
+                CMLBlasContext* hblas = get_blas_context();
+                if (ok && hblas && hblas->initialized)
+                    ok = cml_blas_sgemm_ex(hblas, (const float*)xd, (const float*)wd, yf,
+                                           (int)total_rows, N, K, 1.0f, 0.0f, false, true) == 0;
+                else if (ok) {
+                    const float* x = (const float*)xd;
+                    const float* w = (const float*)wd;
+                    for (size_t m = 0; m < total_rows; m++)
+                        for (int n = 0; n < N; n++) {
+                            float sum = 0.0f;
+                            for (int k = 0; k < K; k++)
+                                sum += x[m * (size_t)K + (size_t)k] *
+                                       w[(size_t)n * (size_t)K + (size_t)k];
+                            yf[m * (size_t)N + (size_t)n] = sum;
+                        }
+                }
+                if (ok && bias_t && bias_t->data) {
+                    void* bt        = NULL;
+                    const float* bd = (const float*)operand_as(bias_t, DTYPE_FLOAT32, &bt);
+                    ok              = bd != NULL;
+                    if (ok)
+                        for (size_t m = 0; m < total_rows; m++)
+                            for (int n = 0; n < N; n++)
+                                yf[m * (size_t)N + (size_t)n] += bd[n];
+                    cml_free(bt);
+                }
+                if (ok)
+                    ok = cml_cast_buffer(yf, DTYPE_FLOAT32, out->data, out->dtype, out->numel) == 0;
+            }
+            cml_free(xt);
+            cml_free(wt);
+            cml_free(yt);
+            if (!ok)
+                return -1;
+            break;
+        }
 
         CMLBlasContext* blas = get_blas_context();
         if (!blas || !blas->initialized ||

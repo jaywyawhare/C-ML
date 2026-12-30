@@ -411,6 +411,55 @@ static int test_matmul(void) {
     tensor_free(tpa);
     tensor_free(tpb);
     tensor_free(pc);
+
+    float af[]  = {1, 2, 3, 4};
+    float bf[]  = {5, 6, 7, 8};
+    Tensor* tfa = tensor_from_data(af, (int[]){2, 2}, 2, NULL);
+    Tensor* tfb = tensor_from_data(bf, (int[]){2, 2}, 2, NULL);
+    Tensor* ha  = tensor_cast(tfa, DTYPE_FLOAT16);
+    Tensor* hb  = tensor_cast(tfb, DTYPE_FLOAT16);
+    Tensor* hc  = uop_matmul(ha, hb);
+    tensor_ensure_executed(hc);
+    ok = ok && hc->dtype == DTYPE_FLOAT16 && fabsf(tensor_get_float(hc, 0) - 19.0f) < 1e-2f &&
+         fabsf(tensor_get_float(hc, 1) - 22.0f) < 1e-2f &&
+         fabsf(tensor_get_float(hc, 2) - 43.0f) < 1e-2f &&
+         fabsf(tensor_get_float(hc, 3) - 50.0f) < 1e-2f;
+
+    double ba[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    double bb[] = {1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0};
+    Tensor* tba = tensor_from_data(ba, (int[]){2, 2, 3}, 3, &cpu_f64);
+    Tensor* tbb = tensor_from_data(bb, (int[]){2, 3, 2}, 3, &cpu_f64);
+    Tensor* bc  = uop_matmul(tba, tbb);
+    tensor_ensure_executed(bc);
+    const double* bcd = (const double*)bc->data;
+    ok = ok && bc->dtype == DTYPE_FLOAT64 && fabs(bcd[0] - 1) < 1e-12 && fabs(bcd[1] - 2) < 1e-12 &&
+         fabs(bcd[2] - 4) < 1e-12 && fabs(bcd[3] - 5) < 1e-12 && fabs(bcd[4] - 7) < 1e-12 &&
+         fabs(bcd[5] - 8) < 1e-12 && fabs(bcd[6] - 10) < 1e-12 && fabs(bcd[7] - 11) < 1e-12;
+
+    double xa[]   = {1, 2, 3, 4};
+    double wa[]   = {1, 0, 0, 1};
+    double bia[]  = {0.5, -0.5};
+    Tensor* tx    = tensor_from_data(xa, (int[]){2, 2}, 2, &cpu_f64);
+    Tensor* tw    = tensor_from_data(wa, (int[]){2, 2}, 2, &cpu_f64);
+    Tensor* tbias = tensor_from_data(bia, (int[]){2}, 1, &cpu_f64);
+    Tensor* ly    = uop_linear(tx, tw, tbias);
+    tensor_ensure_executed(ly);
+    const double* lyd = (const double*)ly->data;
+    ok                = ok && ly->dtype == DTYPE_FLOAT64 && fabs(lyd[0] - 1.5) < 1e-12 &&
+         fabs(lyd[1] - 1.5) < 1e-12 && fabs(lyd[2] - 3.5) < 1e-12 && fabs(lyd[3] - 3.5) < 1e-12;
+
+    tensor_free(tfa);
+    tensor_free(tfb);
+    tensor_free(ha);
+    tensor_free(hb);
+    tensor_free(hc);
+    tensor_free(tba);
+    tensor_free(tbb);
+    tensor_free(bc);
+    tensor_free(tx);
+    tensor_free(tw);
+    tensor_free(tbias);
+    tensor_free(ly);
     return ok;
 }
 

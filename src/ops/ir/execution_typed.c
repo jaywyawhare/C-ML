@@ -122,6 +122,7 @@ size_t cml_nonzero_nd(const Tensor* inp, void* out, DType odt, size_t out_numel)
 static bool handles_own_dtype(UOpType t) {
     switch (t) {
     case UOP_MATMUL:
+    case UOP_LINEAR:
     case UOP_CONV2D:
     case UOP_SOFTMAX:
     case UOP_SOFTMAX_BWD:
