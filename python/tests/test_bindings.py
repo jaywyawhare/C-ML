@@ -449,3 +449,22 @@ def test_row_assignment_size_mismatch_raises(size):
     with pytest.raises(ValueError):
         t[0] = cml.Tensor.ones([size])
     np.testing.assert_array_equal(t.numpy(), np.zeros((2, 4)))
+
+
+@pytest.mark.parametrize("idx", [
+    ([0, 3, 3], [1, 2, 2]), ([[0], [1]], [1, -1, 2]), (slice(None), [0, 4], [1, 3]),
+    ([1, 2], slice(None), [0, 3]), (1, slice(None), [0, 1, 1]), ([2, 0], 1),
+    (np.array([True, False, True, False]), [0, 1]), (None, [0, 1], [1, 0]),
+    (np.array([], np.int64), np.array([], np.int64)),
+])
+def test_integer_array_indexing_matches_numpy(idx):
+    a = np.arange(4 * 5 * 4, dtype=np.float32).reshape(4, 5, 4)
+    x = cml.Tensor.from_numpy(a, requires_grad=True)
+    y = x[idx]
+    assert y.shape == a[idx].shape
+    np.testing.assert_array_equal(y.numpy(), a[idx])
+    if y.numel:
+        y.sum().backward()
+        want = np.zeros_like(a)
+        np.add.at(want, idx, 1.0)
+        np.testing.assert_array_equal(x.grad.numpy(), want)

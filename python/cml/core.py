@@ -1639,6 +1639,87 @@ class Tensor:
         t = Tensor(lib.uop_shrink(self._tensor, starts, ends, nd))
         return t if len(kept) == nd else t.reshape(kept)
 
+    def _paired_index(self, items) -> Optional["Tensor"]:
+        """NumPy integer-array indexing over several dims as one flat gather, else None."""
+        arraylike = (list, np.ndarray, Tensor)
+        n_arraylike = sum(isinstance(it, arraylike) for it in items)
+        n_int = sum(isinstance(it, (int, np.integer)) for it in items)
+        if not n_arraylike or n_arraylike + n_int < 2:
+            return None
+        parsed, n_arrays = [], 0
+        for item in items:
+            if isinstance(item, (list, np.ndarray, Tensor)):
+                arr = item.numpy() if isinstance(item, Tensor) else np.asarray(item)
+                is_mask = arr.dtype == bool or (
+                    arr.dtype.kind == "f" and arr.size > 0
+                    and bool(((arr == 0) | (arr == 1)).all()))
+                if arr.ndim == 0:
+                    parsed.append(arr.astype(np.int64))
+                    continue
+                n_arrays += 1
+                parsed.append(arr.astype(bool) if is_mask else arr.astype(np.int64))
+            elif isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+                parsed.append(np.asarray(item, dtype=np.int64))
+            elif item is None or isinstance(item, slice):
+                parsed.append(item)
+            else:
+                return None
+        spots = [p for p, it in enumerate(parsed) if isinstance(it, np.ndarray)]
+        if not n_arrays or (n_arrays == 1 and spots[-1] - spots[0] == len(spots) - 1):
+            return None
+
+        shape = self.shape
+        basic, arrays, adv, dim = [], [], [], 0
+        for item in parsed:
+            if item is None:
+                basic.append(None)
+                continue
+            mask = isinstance(item, np.ndarray) and item.dtype == bool
+            span = item.ndim if mask else 1
+            if dim + span > len(shape):
+                raise IndexError(f"too many indices for tensor of dimension {len(shape)}")
+            if isinstance(item, slice):
+                basic.append(item)
+            else:
+                if mask and item.shape != shape[dim:dim + span]:
+                    raise IndexError(
+                        f"mask of shape {item.shape} does not match dimension {dim}")
+                for arr in (np.nonzero(item) if mask else (item,)):
+                    adv.append(len(basic))
+                    arrays.append(arr)
+                    basic.append(slice(None))
+            dim += span
+        basic += [slice(None)] * (len(shape) - dim)
+
+        plain = all(isinstance(it, slice) and it == slice(None) for it in basic)
+        t = self if plain else self[tuple(basic)]
+        tshape = t.shape
+        try:
+            bshape = np.broadcast_shapes(*(a.shape for a in arrays))
+        except ValueError:
+            raise IndexError("index arrays could not be broadcast together") from None
+        flat = np.zeros(bshape, dtype=np.int64)
+        total = 1
+        for arr, pos in zip(arrays, adv):
+            size = tshape[pos]
+            if np.any((arr < -size) | (arr >= size)):
+                raise IndexError(f"index out of range for a dimension with size {size}")
+            flat = flat * size + np.where(arr < 0, arr + size, arr)
+            total *= size
+        rest = [p for p in range(len(tshape)) if p not in adv]
+        out_shape = list(bshape) + [tshape[p] for p in rest]
+        before = adv[0] if adv[-1] - adv[0] == len(adv) - 1 else 0
+        order = (list(range(len(bshape), len(bshape) + before)) + list(range(len(bshape)))
+                 + list(range(len(bshape) + before, len(out_shape))))
+        if not flat.size or 0 in out_shape:
+            return self._shrink_dim(0, 0, 0).reshape([out_shape[p] for p in order])
+        if adv + rest != list(range(len(tshape))):
+            t = t.permute(adv + rest)
+        t = t.reshape([total] + [tshape[p] for p in rest])
+        index = Tensor.from_numpy(flat.reshape(-1), dtype=DTYPE_INT64)
+        out = Tensor(lib.uop_gather(t._tensor, index._tensor, 0)).reshape(out_shape)
+        return out.permute(order) if before else out
+
     def __getitem__(self, idx):
         """Index/slice the tensor (``t[...]``), numpy/torch-style.
 
@@ -1672,6 +1753,10 @@ class Tensor:
         view = self._basic_view(items)
         if view is not None:
             return view
+
+        paired = self._paired_index(items)
+        if paired is not None:
+            return paired
 
         copies = any(not (it is None or isinstance(it, slice) and it.step in (None, 1))
                      for it in items)
