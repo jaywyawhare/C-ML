@@ -2441,43 +2441,81 @@ static bool node_inputs_need_grad(struct IRNode* nd) {
 }
 
 /**
+ * List @p root and every node it depends on, in graph order; caller frees, NULL if out of memory.
+ * @param ir (CMLGraph_t)
+ * @param root (struct IRNode*)
+ * @param count (int*)
+ * @return (struct IRNode**)
+ */
+static struct IRNode** collect_ancestors(CMLGraph_t ir, struct IRNode* root, int* count) {
+    for (struct IRNode* p = ir->head; p; p = p->next)
+        p->scratch_idx = -1;
+    int cap = 256, n = 0;
+    struct IRNode** list = cml_malloc((size_t)cap * sizeof(*list));
+    if (!list)
+        return NULL;
+    root->scratch_idx = 0;
+    list[n++]         = root;
+    for (int i = 0; i < n; i++) {
+        struct IRNode* nd = list[i];
+        for (int k = 0; nd->inputs && k < nd->num_inputs; k++) {
+            struct IRNode* src = nd->inputs[k] ? nd->inputs[k]->ir_node : NULL;
+            if (!src || nd->inputs[k]->ir_context != ir || src->scratch_idx != -1)
+                continue;
+            if (n == cap) {
+                struct IRNode** grown = cml_realloc(list, (size_t)cap * 2 * sizeof(*list));
+                if (!grown) {
+                    cml_free(list);
+                    return NULL;
+                }
+                list = grown;
+                cap *= 2;
+            }
+            src->scratch_idx = 0;
+            list[n++]        = src;
+        }
+    }
+    *count = n;
+    n      = 0;
+    for (struct IRNode* p = ir->head; p && n < *count; p = p->next)
+        if (p->scratch_idx == 0)
+            list[n++] = p;
+    *count = n;
+    return list;
+}
+
+/**
  * Build the reverse pass of @p loss_node into @p ir and publish each leaf's gradient.
  * @param ir (CMLGraph_t)
  * @param loss_node (struct IRNode*)
  * @param seed (Tensor*)
  * @param differentiable_grads (bool)
  * @param vjp_first (uint64_t*)
+ * @param vjp_start (struct IRNode**) - receives the last node before the reverse pass
  * @return (int)
  */
 static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed,
-                              bool differentiable_grads, uint64_t* vjp_first) {
+                              bool differentiable_grads, uint64_t* vjp_first,
+                              struct IRNode** vjp_start) {
     Tensor* loss_out        = loss_node->output;
     bool had_backward_nodes = ir->has_backward_nodes;
     if (!ir->has_backward_nodes) {
         ir->is_decomposed = false;
         cml_ir_decompose(ir);
     } else if (ir->decomposed_frontier && ir->tail != ir->decomposed_frontier) {
-        cml_ir_decompose_from(ir, ir->decomposed_frontier->next);
+        cml_ir_decompose(ir);
     }
     ir->decomposed_frontier = NULL;
     *vjp_first              = ir->node_seq;
+    *vjp_start              = ir->tail;
     struct IRNode* resolved = (struct IRNode*)loss_out->ir_node;
     if (resolved)
         loss_node = resolved;
 
-    int n = 0;
-    for (struct IRNode* p = ir->head; p; p = p->next)
-        n++;
-    if (n == 0)
-        return 0;
-    struct IRNode** nodes = cml_malloc((size_t)n * sizeof(struct IRNode*));
+    int n                 = 0;
+    struct IRNode** nodes = collect_ancestors(ir, loss_node, &n);
     if (!nodes)
         return -1;
-    {
-        int i = 0;
-        for (struct IRNode* p = ir->head; p; p = p->next)
-            nodes[i++] = p;
-    }
 
     GradMap map  = {.differentiable = differentiable_grads};
     GradMap live = {0};
@@ -2619,9 +2657,10 @@ fail:
 int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool differentiable_grads) {
     if (!ir || !loss_node || !loss_node->output)
         return -1;
-    uint64_t vjp_first = 0;
-    int rc             = build_reverse_pass(ir, loss_node, seed, differentiable_grads, &vjp_first);
-    for (struct IRNode* n = ir->head; rc == 0 && !differentiable_grads && n; n = n->next) {
+    uint64_t vjp_first       = 0;
+    struct IRNode* vjp_start = NULL;
+    int rc = build_reverse_pass(ir, loss_node, seed, differentiable_grads, &vjp_first, &vjp_start);
+    for (struct IRNode* n = vjp_start; rc == 0 && !differentiable_grads && n; n = n->next) {
         if (n->id <= vjp_first)
             continue;
         n->grad_inert = true;

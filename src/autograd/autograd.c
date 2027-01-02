@@ -322,6 +322,8 @@ static void viz_export_graph(CMLGraph_t viz_ir) {
     }
 }
 
+void cml_ir_grad_log_prune(CMLGraph_t ir);
+
 /**
  * Reverse-mode autodiff from a (usually scalar) tensor; returns 0 on success, -1 on failure.
  * @param tensor (Tensor*)
@@ -384,6 +386,7 @@ int tensor_backward_ex(Tensor* tensor, Tensor* gradient, bool retain_graph, bool
             tensor_release(t->grad);
             t->grad = NULL;
         }
+        cml_ir_grad_log_prune(gctx);
     }
 
     if (cml_viz_enabled() && !cml_flag_enabled(CML_FLAG_NO_EXPORT))

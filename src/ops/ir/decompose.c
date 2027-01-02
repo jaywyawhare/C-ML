@@ -264,12 +264,13 @@ static void retire_node(CMLGraph_t ir, struct IRNode* node, struct IRNode* to) {
 /**
  * Move every edge on a retired node to its replacement, then free the retired nodes.
  * @param ir (CMLGraph_t)
+ * @param before (struct IRNode*) - node preceding every retired one, NULL for the head
  * @return (void)
  */
-static void retired_flush(CMLGraph_t ir) {
+static void retired_flush(CMLGraph_t ir, struct IRNode* before) {
     if (!g_retired_n)
         return;
-    for (struct IRNode* n = ir->head; n; n = n->next) {
+    for (struct IRNode* n = before ? before->next : ir->head; n; n = n->next) {
         for (int i = 0; n->input_nodes && i < n->num_inputs; i++) {
             struct IRNode* p = n->input_nodes[i];
             while (p && p->scratch_idx >= 0 && p->scratch_idx < g_retired_n &&
@@ -2187,7 +2188,7 @@ void cml_ir_expand_channel_norms(CMLGraph_t ir) {
         next = node->next;
         lower_node(ir, node, &prev, node->type == UOP_CHANNEL_NORM ? expand_channel_norm : NULL);
     }
-    retired_flush(ir);
+    retired_flush(ir, NULL);
 }
 
 /**
@@ -2217,7 +2218,7 @@ static int decompose_scan(CMLGraph_t ir, struct IRNode* before) {
             break;
     }
 
-    retired_flush(ir);
+    retired_flush(ir, before);
     ir->is_decomposed       = true;
     ir->decomposed_frontier = ir->tail;
     LOG_DEBUG("IR decomposition pass complete");

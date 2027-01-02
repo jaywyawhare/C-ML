@@ -196,6 +196,23 @@ int cml_ir_grad_log_append(CMLGraph_t ir, Tensor* t) {
     return 0;
 }
 
+void cml_ir_grad_log_prune(CMLGraph_t ir);
+/**
+ * Drop log entries whose tensor no longer holds a gradient.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+void cml_ir_grad_log_prune(CMLGraph_t ir) {
+    int dropped = 0;
+    for (int i = 0; i < ir->grad_publish_count; i++)
+        if (ir->grad_publish_log[i] && !ir->grad_publish_log[i]->grad) {
+            ir->grad_publish_log[i] = NULL;
+            dropped++;
+        }
+    if (dropped)
+        grad_log_reindex(ir);
+}
+
 /**
  * Free @p ir's grad-publish log and its index.
  * @param ir (CMLGraph_t)

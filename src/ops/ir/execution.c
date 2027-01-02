@@ -7304,39 +7304,60 @@ int cml_ir_execute(CMLGraph_t ir) {
 }
 
 /**
- * Mark `target` and every not-yet-marked producer it transitively reads as used.
+ * List the unexecuted nodes `target` needs, producers first; caller frees, NULL if out of memory.
  * @param target (struct IRNode*)
- * @return (int)
+ * @param count (size_t*)
+ * @return (struct IRNode**)
  */
-static int dce_mark_cone(struct IRNode* target) {
-    size_t cap = 4096, top = 0;
-    struct IRNode** stk = (struct IRNode**)cml_malloc(cap * sizeof(*stk));
-    if (!stk)
-        return -1;
-    stk[top++] = target;
-    while (top > 0) {
-        struct IRNode* cur = stk[--top];
-        if (!cur || cur->is_used)
-            continue;
-        cur->is_used = true;
-        for (int i = 0; i < cur->num_inputs && cur->inputs; i++) {
-            Tensor* inp = cur->inputs[i];
-            if (!inp || !inp->ir_node || inp->ir_node->is_used)
-                continue;
-            if (top == cap) {
-                struct IRNode** grown = (struct IRNode**)cml_realloc(stk, 2 * cap * sizeof(*stk));
-                if (!grown) {
-                    cml_free(stk);
-                    return -1;
-                }
-                stk = grown;
-                cap *= 2;
-            }
-            stk[top++] = inp->ir_node;
-        }
+static struct IRNode** pending_cone(struct IRNode* target, size_t* count) {
+    typedef struct {
+        struct IRNode* node;
+        int next;
+    } Frame;
+    size_t cap = 64, top = 0, n = 0;
+    Frame* stack          = cml_malloc(cap * sizeof(*stack));
+    struct IRNode** order = cml_malloc(cap * sizeof(*order));
+    bool ok               = stack && order;
+    if (ok) {
+        target->is_used = true;
+        stack[top++]    = (Frame){target, 0};
     }
-    cml_free(stk);
-    return 0;
+    while (ok && top > 0) {
+        Frame* f            = &stack[top - 1];
+        struct IRNode* node = f->node;
+        if (!node->inputs || f->next >= node->num_inputs) {
+            order[n++] = node;
+            top--;
+            continue;
+        }
+        Tensor* in         = node->inputs[f->next++];
+        struct IRNode* src = in ? in->ir_node : NULL;
+        if (!src || src->is_used || (src->is_executed && in->is_executed))
+            continue;
+        if (top + n + 1 > cap) {
+            Frame* s2          = cml_realloc(stack, 2 * cap * sizeof(*stack));
+            stack              = s2 ? s2 : stack;
+            struct IRNode** o2 = s2 ? cml_realloc(order, 2 * cap * sizeof(*order)) : NULL;
+            order              = o2 ? o2 : order;
+            ok                 = s2 && o2;
+            cap *= 2;
+            if (!ok)
+                break;
+        }
+        src->is_used = true;
+        stack[top++] = (Frame){src, 0};
+    }
+    for (size_t i = 0; i < n; i++)
+        order[i]->is_used = false;
+    while (top > 0)
+        stack[--top].node->is_used = false;
+    cml_free(stack);
+    if (!ok) {
+        cml_free(order);
+        return NULL;
+    }
+    *count = n;
+    return order;
 }
 
 /**
@@ -7388,18 +7409,18 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
             target_node = target_output->ir_node;
     }
 
-    struct IRNode* node = cml_ir_first_pending(ir, NULL);
-    for (struct IRNode* n = node; n; n = n == target_node ? NULL : n->next)
-        n->is_used = false;
-    if (dce_mark_cone(target_node) != 0)
+    size_t count         = 0;
+    struct IRNode** cone = pending_cone(target_node, &count);
+    if (!cone)
         return -1;
 
     int first_error     = 0;
     const int debug     = cml_flag(CML_FLAG_DEBUG);
     const int check_nan = cml_flag_enabled(CML_FLAG_CHECK_NAN);
     size_t step         = 0;
-    while (node) {
-        if (node->is_used && !node->is_executed && node->output) {
+    for (size_t i = 0; i < count; i++) {
+        struct IRNode* node = cone[i];
+        if (!node->is_executed && node->output) {
             const double t0 = debug >= 2 ? cml_monotonic_ms() : 0.0;
             bool upstream   = exec_inputs_failed(node);
             int rc          = upstream ? -1 : view_shares_input(node) ? 0 : cpu_execute_node(node);
@@ -7412,10 +7433,8 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
                 exec_record_failure(node, upstream || nonfinite, &first_error);
             exec_count_node(ir, node);
         }
-        if (node == target_node)
-            break;
-        node = node->next;
     }
+    cml_free(cone);
 
     return first_error;
 }
