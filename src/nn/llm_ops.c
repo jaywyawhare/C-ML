@@ -1690,6 +1690,67 @@ void cml_tokenizer_free(CMLTokenizer* tok) {
     cml_free(tok);
 }
 
+typedef struct {
+    double rank;
+    int left;
+    int right;
+    int left_len;
+    int right_len;
+} BPEHeapItem;
+
+/**
+ * True when heap item x should pop before y (lower rank, then leftmost position).
+ * @param x (const BPEHeapItem*)
+ * @param y (const BPEHeapItem*)
+ * @return (bool)
+ */
+static bool bpe_heap_less(const BPEHeapItem* x, const BPEHeapItem* y) {
+    return x->rank < y->rank || (x->rank == y->rank && x->left < y->left);
+}
+
+/**
+ * Push an item onto the binary min-heap.
+ * @param heap (BPEHeapItem*)
+ * @param n (int*)
+ * @param item (BPEHeapItem)
+ * @return (void)
+ */
+static void bpe_heap_push(BPEHeapItem* heap, int* n, BPEHeapItem item) {
+    int i   = (*n)++;
+    heap[i] = item;
+    while (i > 0 && bpe_heap_less(&heap[i], &heap[(i - 1) / 2])) {
+        BPEHeapItem t     = heap[i];
+        heap[i]           = heap[(i - 1) / 2];
+        heap[(i - 1) / 2] = t;
+        i                 = (i - 1) / 2;
+    }
+}
+
+/**
+ * Pop the minimum item from the binary min-heap.
+ * @param heap (BPEHeapItem*)
+ * @param n (int*)
+ * @return (BPEHeapItem)
+ */
+static BPEHeapItem bpe_heap_pop(BPEHeapItem* heap, int* n) {
+    BPEHeapItem top = heap[0];
+    heap[0]         = heap[--(*n)];
+    for (int i = 0;;) {
+        int l = 2 * i + 1, r = l + 1, m = i;
+        if (l < *n && bpe_heap_less(&heap[l], &heap[m]))
+            m = l;
+        if (r < *n && bpe_heap_less(&heap[r], &heap[m]))
+            m = r;
+        if (m == i)
+            break;
+        BPEHeapItem t = heap[i];
+        heap[i]       = heap[m];
+        heap[m]       = t;
+        i             = m;
+    }
+    return top;
+}
+
 #define SPM_SPACE "\xe2\x96\x81"
 
 /**
@@ -1779,22 +1840,52 @@ static int* spm_encode(CMLTokenizer* tok, const char* text, int* num_tokens) {
     }
     beg[n] = nl;
 
-    for (;;) {
-        int best    = -1;
-        double high = 0.0, prio;
-        for (int i = 0; i + 1 < n; i++) {
-            if (spm_pair(tok, norm + beg[i], beg[i + 1] - beg[i], beg[i + 2] - beg[i + 1], buf,
-                         &prio) &&
-                (best < 0 || prio > high)) {
-                best = i;
-                high = prio;
-            }
-        }
-        if (best < 0)
-            break;
-        memmove(&beg[best + 1], &beg[best + 2], (size_t)(n - best - 1) * sizeof(size_t));
-        n--;
+    int* link       = cml_malloc((size_t)(3 * n + 1) * sizeof(int));
+    BPEHeapItem* hp = cml_malloc((size_t)(2 * n + 1) * sizeof(BPEHeapItem));
+    if (!link || !hp) {
+        cml_free(link);
+        cml_free(hp);
+        cml_free(norm);
+        cml_free(buf);
+        cml_free(beg);
+        cml_free(ids);
+        return NULL;
     }
+    int *len = link, *next = link + n, *prev = next + n, heap_n = 0;
+    double prio;
+    for (int i = 0; i < n; i++) {
+        len[i]  = (int)(beg[i + 1] - beg[i]);
+        next[i] = i + 1 < n ? i + 1 : -1;
+        prev[i] = i - 1;
+    }
+    for (int i = 0; i + 1 < n; i++)
+        if (spm_pair(tok, norm + beg[i], (size_t)len[i], (size_t)len[i + 1], buf, &prio))
+            bpe_heap_push(hp, &heap_n, (BPEHeapItem){-prio, i, i + 1, len[i], len[i + 1]});
+    while (heap_n > 0) {
+        BPEHeapItem it = bpe_heap_pop(hp, &heap_n);
+        int l = it.left, r = it.right;
+        if (len[l] != it.left_len || next[l] != r || len[r] != it.right_len)
+            continue;
+        len[l] += len[r];
+        len[r]  = 0;
+        next[l] = next[r];
+        if (next[l] >= 0)
+            prev[next[l]] = l;
+        int pair[2] = {prev[l], l};
+        for (int k = 0; k < 2; k++) {
+            int a = pair[k], b = a >= 0 ? next[a] : -1;
+            if (b >= 0 && spm_pair(tok, norm + beg[a], (size_t)len[a], (size_t)len[b], buf, &prio))
+                bpe_heap_push(hp, &heap_n, (BPEHeapItem){-prio, a, b, len[a], len[b]});
+        }
+    }
+    int kept = 0;
+    for (int i = 0; n > 0 && i >= 0; i = next[i])
+        beg[kept++] = beg[i];
+    if (n > 0)
+        beg[kept] = nl;
+    n = kept;
+    cml_free(link);
+    cml_free(hp);
 
     int count = 0;
     if (tok->add_bos && tok->bos_token_id >= 0)
@@ -1870,67 +1961,6 @@ int cml_tokenizer_set_sentencepiece(CMLTokenizer* tok, const float* scores, bool
     tok->add_bos          = add_bos;
     tok->add_space_prefix = add_space_prefix;
     return 0;
-}
-
-typedef struct {
-    int rank;
-    int left;
-    int right;
-    int left_len;
-    int right_len;
-} BPEHeapItem;
-
-/**
- * True when heap item x should pop before y (lower rank, then leftmost position).
- * @param x (const BPEHeapItem*)
- * @param y (const BPEHeapItem*)
- * @return (bool)
- */
-static bool bpe_heap_less(const BPEHeapItem* x, const BPEHeapItem* y) {
-    return x->rank < y->rank || (x->rank == y->rank && x->left < y->left);
-}
-
-/**
- * Push an item onto the binary min-heap.
- * @param heap (BPEHeapItem*)
- * @param n (int*)
- * @param item (BPEHeapItem)
- * @return (void)
- */
-static void bpe_heap_push(BPEHeapItem* heap, int* n, BPEHeapItem item) {
-    int i   = (*n)++;
-    heap[i] = item;
-    while (i > 0 && bpe_heap_less(&heap[i], &heap[(i - 1) / 2])) {
-        BPEHeapItem t     = heap[i];
-        heap[i]           = heap[(i - 1) / 2];
-        heap[(i - 1) / 2] = t;
-        i                 = (i - 1) / 2;
-    }
-}
-
-/**
- * Pop the minimum item from the binary min-heap.
- * @param heap (BPEHeapItem*)
- * @param n (int*)
- * @return (BPEHeapItem)
- */
-static BPEHeapItem bpe_heap_pop(BPEHeapItem* heap, int* n) {
-    BPEHeapItem top = heap[0];
-    heap[0]         = heap[--(*n)];
-    for (int i = 0;;) {
-        int l = 2 * i + 1, r = l + 1, m = i;
-        if (l < *n && bpe_heap_less(&heap[l], &heap[m]))
-            m = l;
-        if (r < *n && bpe_heap_less(&heap[r], &heap[m]))
-            m = r;
-        if (m == i)
-            break;
-        BPEHeapItem t = heap[i];
-        heap[i]       = heap[m];
-        heap[m]       = t;
-        i             = m;
-    }
-    return top;
 }
 
 /**
