@@ -1267,15 +1267,9 @@ static float* moe_gate_probs(const float* in_data, const float* gate_w, int tota
     if (!probs)
         return NULL;
 
-    for (int t = 0; t < total_tokens; t++) {
-        for (int e = 0; e < num_experts; e++) {
-            float sum = 0.0f;
-            for (int d = 0; d < input_dim; d++) {
-                sum += in_data[t * input_dim + d] * gate_w[d * num_experts + e];
-            }
-            probs[t * num_experts + e] = sum;
-        }
-    }
+    for (int t = 0; t < total_tokens; t++)
+        cml_attn_mix_rows(in_data + (size_t)t * input_dim, gate_w, (size_t)num_experts, input_dim,
+                          num_experts, probs + (size_t)t * num_experts);
 
     cml_softmax_rows_inplace(probs, total_tokens, num_experts);
     return probs;
@@ -1414,21 +1408,15 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
             if (!w1_data || !w2_data)
                 continue;
 
-            for (int h = 0; h < hidden_dim; h++) {
-                float sum = 0.0f;
-                for (int d = 0; d < input_dim; d++) {
-                    sum += token_in[d] * w1_data[d * hidden_dim + h];
-                }
-                expert_hidden[h] = sum > 0.0f ? sum : 0.0f;
-            }
+            memset(expert_hidden, 0, (size_t)hidden_dim * sizeof(float));
+            cml_attn_mix_rows(token_in, w1_data, (size_t)hidden_dim, input_dim, hidden_dim,
+                              expert_hidden);
+            for (int h = 0; h < hidden_dim; h++)
+                expert_hidden[h] = expert_hidden[h] > 0.0f ? expert_hidden[h] : 0.0f;
 
-            for (int d = 0; d < input_dim; d++) {
-                float sum = 0.0f;
-                for (int h = 0; h < hidden_dim; h++) {
-                    sum += expert_hidden[h] * w2_data[h * input_dim + d];
-                }
-                expert_out[d] = sum;
-            }
+            memset(expert_out, 0, (size_t)input_dim * sizeof(float));
+            cml_attn_mix_rows(expert_hidden, w2_data, (size_t)input_dim, hidden_dim, input_dim,
+                              expert_out);
 
             for (int d = 0; d < input_dim; d++) {
                 token_out[d] += weight * expert_out[d];
