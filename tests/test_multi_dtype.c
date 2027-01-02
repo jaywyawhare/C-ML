@@ -546,6 +546,36 @@ static int test_half(void) {
 }
 
 /**
+ * Integer matmul wraps in the element width, across the unrolled and tail columns.
+ * @return (int)
+ */
+static int test_int_matmul_wraps(void) {
+    int8_t av[3 * 7], bv[7 * 19];
+    for (int i = 0; i < 3 * 7; i++)
+        av[i] = (int8_t)(i * 37 + 90);
+    for (int i = 0; i < 7 * 19; i++)
+        bv[i] = (int8_t)(i * 53 - 120);
+    TensorConfig cfg = cpu_f32;
+    cfg.dtype        = DTYPE_INT8;
+    Tensor* a        = tensor_from_data(av, (int[]){3, 7}, 2, &cfg);
+    Tensor* b        = tensor_from_data(bv, (int[]){7, 19}, 2, &cfg);
+    Tensor* c        = uop_matmul(a, b);
+    tensor_ensure_executed(c);
+    int ok = c && c->dtype == DTYPE_INT8 && c->numel == 3 * 19;
+    for (int m = 0; ok && m < 3; m++)
+        for (int n = 0; n < 19; n++) {
+            int64_t sum = 0;
+            for (int k = 0; k < 7; k++)
+                sum += (int64_t)av[m * 7 + k] * bv[k * 19 + n];
+            ok = ok && ((const int8_t*)c->data)[m * 19 + n] == (int8_t)sum;
+        }
+    tensor_free(a);
+    tensor_free(b);
+    tensor_free(c);
+    return ok;
+}
+
+/**
  * Grouped, strided, padded conv with bias in one float dtype against a direct loop.
  * @param dt (DType)
  * @return (int)
@@ -608,6 +638,7 @@ int main(void) {
     CHECK("matmul", test_matmul());
     CHECK("conv2d", test_conv2d());
     CHECK("half_f16_bf16", test_half());
+    CHECK("int_matmul_wraps", test_int_matmul_wraps());
     CHECK("conv2d_f64", conv_matches_direct(DTYPE_FLOAT64));
     CHECK("conv2d_f16", conv_matches_direct(DTYPE_FLOAT16));
     CHECK("conv2d_bf16", conv_matches_direct(DTYPE_BFLOAT16));

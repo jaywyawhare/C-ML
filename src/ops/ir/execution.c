@@ -1266,6 +1266,59 @@ static int cpu_reduce_generic(struct IRNode* node, const void* in, void* outp, D
     return 0;
 }
 
+typedef struct {
+    const void *a, *b;
+    void* c;
+    size_t a_stride, b_stride, M, K, N, width;
+} IntMatmulJob;
+
+/**
+ * Multiply rows [start, end) of an integer matmul, wrapping in the element width.
+ * @param data (void*) - IntMatmulJob
+ * @param start (size_t) - counted over the batch
+ * @param end (size_t)
+ * @return (void)
+ */
+CML_SIMD_CLONES static void int_matmul_task(void* data, size_t start, size_t end) {
+    const IntMatmulJob* j = data;
+#define INT_ROWS(U, WIDE)                                                                          \
+    for (size_t r = start; r < end; r++) {                                                         \
+        size_t bt = r / j->M, m = r % j->M, K = j->K, N = j->N;                                    \
+        const U* a    = (const U*)j->a + bt * j->a_stride + m * K;                                 \
+        const U* b    = (const U*)j->b + bt * j->b_stride;                                         \
+        U* restrict c = (U*)j->c + r * N;                                                          \
+        memset(c, 0, N * sizeof(U));                                                               \
+        size_t k = 0;                                                                              \
+        for (; k + 4 <= K; k += 4) {                                                               \
+            WIDE x = a[k], y = a[k + 1], z = a[k + 2], w = a[k + 3];                               \
+            const U* restrict row = b + k * N;                                                     \
+            for (size_t n = 0; n < N; n++)                                                         \
+                c[n] = (U)(c[n] + x * row[n] + y * row[N + n] + z * row[2 * N + n] +               \
+                           w * row[3 * N + n]);                                                    \
+        }                                                                                          \
+        for (; k < K; k++) {                                                                       \
+            WIDE x = a[k];                                                                         \
+            for (size_t n = 0; n < N; n++)                                                         \
+                c[n] = (U)(c[n] + x * b[k * N + n]);                                               \
+        }                                                                                          \
+    }
+    switch (j->width) {
+    case 1:
+        INT_ROWS(uint8_t, uint32_t)
+        break;
+    case 2:
+        INT_ROWS(uint16_t, uint32_t)
+        break;
+    case 4:
+        INT_ROWS(uint32_t, uint32_t)
+        break;
+    default:
+        INT_ROWS(uint64_t, uint64_t)
+        break;
+    }
+#undef INT_ROWS
+}
+
 /**
  * Dtype-generic batched matmul C[b] = A[b] @ B[b]; a zero batch stride broadcasts that operand.
  * @param A (const void*)
@@ -1282,6 +1335,13 @@ static int cpu_reduce_generic(struct IRNode* node, const void* in, void* outp, D
  */
 static int cpu_matmul_generic(const void* A, const void* B, void* C, int batch, size_t a_stride,
                               size_t b_stride, int M, int K, int N, DType dt) {
+    if (cml_dtype_is_int(dt) && dt != DTYPE_BOOL) {
+        IntMatmulJob job = {A, B, C, a_stride, b_stride, M, K, N, cml_dtype_size(dt)};
+        size_t rows      = (size_t)batch * (size_t)M;
+        if (rows && N)
+            cpu_parallel(int_matmul_task, &job, rows, rows * (size_t)K * (size_t)N);
+        return 0;
+    }
 #define CML_MATMUL(CTYPE, ACC, LOAD, STORE)                                                        \
     do {                                                                                           \
         const CTYPE* a = (const CTYPE*)A;                                                          \
@@ -1315,30 +1375,6 @@ static int cpu_matmul_generic(const void* A, const void* B, void* C, int batch, 
         return 0;
     case DTYPE_BFLOAT16:
         CML_MATMUL(uint16_t, float, bf16_to_float, float_to_bf16);
-        return 0;
-    case DTYPE_INT64:
-        CML_MATMUL_T(int64_t, int64_t);
-        return 0;
-    case DTYPE_INT32:
-        CML_MATMUL_T(int32_t, int64_t);
-        return 0;
-    case DTYPE_INT16:
-        CML_MATMUL_T(int16_t, int64_t);
-        return 0;
-    case DTYPE_INT8:
-        CML_MATMUL_T(int8_t, int64_t);
-        return 0;
-    case DTYPE_UINT8:
-        CML_MATMUL_T(uint8_t, uint64_t);
-        return 0;
-    case DTYPE_UINT16:
-        CML_MATMUL_T(uint16_t, uint64_t);
-        return 0;
-    case DTYPE_UINT32:
-        CML_MATMUL_T(uint32_t, uint64_t);
-        return 0;
-    case DTYPE_UINT64:
-        CML_MATMUL_T(uint64_t, uint64_t);
         return 0;
     default:
         return -1;
