@@ -3,6 +3,7 @@
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
 #include "core/logging.h"
+#include "core/name_index.h"
 #include "core/serialization.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -203,9 +204,12 @@ typedef struct {
     TensorName* names;
     int num_names;
     int cap_names;
+    CMLNameIndex name_index;
+    CMLPtrIndex tensor_names;
 
     Tensor** user_inputs;
     int num_user_inputs;
+    CMLPtrIndex input_index;
 
     int num_nodes_emitted;
     int num_initializers;
@@ -231,16 +235,23 @@ static const char* ctx_error(ExportCtx* c, const char* fmt, ...) {
 }
 
 /**
+ * Name of entry @p i of the export name table.
+ * @param owner (const void*)
+ * @param i (int)
+ * @return (const char*)
+ */
+static const char* export_name_at(const void* owner, int i) {
+    return ((const ExportCtx*)owner)->names[i].name;
+}
+
+/**
  * True if @p name is already registered in the export name table.
  * @param c (const ExportCtx*)
  * @param name (const char*)
  * @return (bool)
  */
 static bool name_taken(const ExportCtx* c, const char* name) {
-    for (int i = 0; i < c->num_names; i++)
-        if (strcmp(c->names[i].name, name) == 0)
-            return true;
-    return false;
+    return cml_name_index_find(&c->name_index, export_name_at, c, c->num_names, name) >= 0;
 }
 
 /**
@@ -252,10 +263,9 @@ static bool name_taken(const ExportCtx* c, const char* name) {
  * @return (const char*)
  */
 static const char* intern_name(ExportCtx* c, Tensor* t, const char* name, const char* suffix) {
-    if (t)
-        for (int i = 0; i < c->num_names; i++)
-            if (c->names[i].t == t)
-                return c->names[i].name;
+    int* found = cml_ptr_index_find(&c->tensor_names, t);
+    if (found)
+        return c->names[*found].name;
     if (c->num_names == c->cap_names) {
         int nc         = c->cap_names ? c->cap_names * 2 : 32;
         TensorName* nn = (TensorName*)realloc(c->names, (size_t)nc * sizeof(TensorName));
@@ -277,9 +287,15 @@ static const char* intern_name(ExportCtx* c, Tensor* t, const char* name, const 
     snprintf(copy, cap, "%s%s", base, sfx);
     for (int k = c->num_names; copy[0] && name_taken(c, copy); k++)
         snprintf(copy, cap, "%s%s_%d", base, sfx, k);
+    if (!cml_ptr_index_add(&c->tensor_names, t, c->num_names)) {
+        free(copy);
+        ctx_error(c, "out of memory");
+        return NULL;
+    }
     TensorName* e = &c->names[c->num_names++];
     e->t          = t;
     e->name       = copy;
+    cml_name_index_sync(&c->name_index, export_name_at, c, c->num_names);
     return e->name;
 }
 
@@ -290,25 +306,8 @@ static const char* intern_name(ExportCtx* c, Tensor* t, const char* name, const 
  * @return (const char*)
  */
 static const char* lookup_name(ExportCtx* c, Tensor* t) {
-    if (!t)
-        return NULL;
-    for (int i = 0; i < c->num_names; i++)
-        if (c->names[i].t == t)
-            return c->names[i].name;
-    return NULL;
-}
-
-/**
- * True if @p t is one of the caller-declared graph inputs (vs. an initializer).
- * @param c (ExportCtx*)
- * @param t (Tensor*)
- * @return (bool)
- */
-static bool is_user_input(ExportCtx* c, Tensor* t) {
-    for (int i = 0; i < c->num_user_inputs; i++)
-        if (c->user_inputs[i] == t)
-            return true;
-    return false;
+    int* found = cml_ptr_index_find(&c->tensor_names, t);
+    return found ? c->names[*found].name : NULL;
 }
 
 /**
@@ -375,13 +374,10 @@ static const char* leaf_name(ExportCtx* c, Tensor* t) {
         return existing;
 
     char buf[64];
-    if (is_user_input(c, t)) {
-        for (int i = 0; i < c->num_user_inputs; i++) {
-            if (c->user_inputs[i] == t) {
-                snprintf(buf, sizeof(buf), "input_%d", i);
-                return intern_name(c, t, buf, NULL);
-            }
-        }
+    int* input = cml_ptr_index_find(&c->input_index, t);
+    if (input) {
+        snprintf(buf, sizeof(buf), "input_%d", *input);
+        return intern_name(c, t, buf, NULL);
     }
     snprintf(buf, sizeof(buf), "init_%d", c->num_initializers);
     const char* nm = intern_name(c, t, buf, NULL);
@@ -804,13 +800,7 @@ static bool build_attrs(ExportCtx* c, struct IRNode* n, AttrList* attrs) {
  * @return (const char*)
  */
 static const char* ensure_one_scalar(ExportCtx* c) {
-    Tensor* existing = NULL;
-    for (int i = 0; i < c->num_names; i++)
-        if (strcmp(c->names[i].name, "cml_one_f32") == 0) {
-            existing = c->names[i].t;
-            break;
-        }
-    if (existing)
+    if (name_taken(c, "cml_one_f32"))
         return "cml_one_f32";
 
     TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .has_dtype = true};
@@ -1013,6 +1003,12 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
 
     int rc = -1;
 
+    for (int i = 0; i < num_inputs; i++)
+        if (!cml_ptr_index_add(&c.input_index, graph_inputs[i], i)) {
+            ctx_error(&c, "out of memory");
+            goto done;
+        }
+
     int idx          = 0;
     struct IRNode* n = ir->head;
     for (; n; n = n->next, idx++) {
@@ -1201,6 +1197,9 @@ done:
     for (int i = 0; i < c.num_names; i++)
         free(c.names[i].name);
     free(c.names);
+    cml_name_index_reset(&c.name_index);
+    cml_ptr_index_reset(&c.tensor_names);
+    cml_ptr_index_reset(&c.input_index);
     if (rc != 0)
         LOG_ERROR("onnx_export: export failed: %s", c.err[0] ? c.err : "unknown error");
     return rc;

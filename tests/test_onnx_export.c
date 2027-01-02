@@ -337,6 +337,44 @@ static void test_roundtrip_softmax(void) {
     }
 }
 
+/**
+ * A graph large enough to use the name and tensor indexes keeps names unique and values intact.
+ * @return (void)
+ */
+static void test_roundtrip_indexed_names(void) {
+    printf("Test: export/import round-trip with many named tensors\n");
+    const char* path = test_tmp_path("cml_onnx_names.onnx");
+    float xd[2] = {1.0f, 2.0f}, wd[2] = {0.5f, 0.25f};
+    int shape[1] = {2};
+    Tensor* x    = tensor_from_data(xd, shape, 1, &(TensorConfig){0});
+    Tensor* w    = tensor_from_data(wd, shape, 1, &(TensorConfig){0});
+    Tensor* y    = x;
+    float ref[2] = {1.0f, 2.0f};
+    for (int i = 0; i < 40; i++) {
+        y = uop_add(uop_neg(uop_neg(y)), w);
+        for (int k = 0; k < 2; k++)
+            ref[k] += wd[k];
+    }
+    CHECK("export succeeded",
+          cml_onnx_export_graph((struct CMLGraph*)y->ir_context, &x, 1, &y, 1, path) == 0);
+
+    CMLONNXModel* m = reimport(path);
+    if (m) {
+        int clashes = 0;
+        for (int i = 0; i < m->graph.num_nodes; i++)
+            for (int j = 0; j < i; j++)
+                clashes += strcmp(m->graph.nodes[i].outputs[0], m->graph.nodes[j].outputs[0]) == 0;
+        CHECK("node output names are unique", clashes == 0);
+        Tensor* out = NULL;
+        CHECK("run succeeded", cml_onnx_run(m, &x, 1, &out, 1) == 0);
+        CHECK("values match", out && APPROX(((float*)tensor_data_ptr(out))[0] / ref[0], 1.0f) &&
+                                  APPROX(((float*)tensor_data_ptr(out))[1] / ref[1], 1.0f));
+        tensor_free(out);
+        cml_onnx_free(m);
+    }
+    cml_reset_ir_context();
+}
+
 int main(void) {
     printf("=== ONNX Export Tests ===\n\n");
 
@@ -346,6 +384,7 @@ int main(void) {
     test_full_flatten_stays_flatten();
     test_roundtrip_maxpool();
     test_roundtrip_softmax();
+    test_roundtrip_indexed_names();
 
     return TEST_SUMMARY();
 }
