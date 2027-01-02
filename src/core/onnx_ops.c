@@ -1,5 +1,6 @@
 #include "core/onnx.h"
 #include "core/logging.h"
+#include "core/name_index.h"
 #include "ops/uops.h"
 #include "tensor/dtype_access.h"
 #include "tensor/tensor.h"
@@ -20,6 +21,7 @@ typedef struct {
     size_t cap, count;
     Tensor** owned;
     size_t n_owned, cap_owned;
+    CMLPtrIndex claimable;
 } TensorMap;
 
 /**
@@ -96,12 +98,18 @@ static bool tensor_map_set(TensorMap* map, const char* name, Tensor* t) {
 }
 
 /**
- * Record a tensor produced while running the graph so it can be released afterwards.
+ * Record a produced tensor once, unless borrowed, so it can be released afterwards.
  * @param map (TensorMap*)
  * @param t (Tensor*)
  * @return (bool)
  */
 static bool tensor_map_own(TensorMap* map, Tensor* t) {
+    if (cml_ptr_index_find(&map->claimable, t))
+        return true;
+    if (!cml_ptr_index_add(&map->claimable, t, 1)) {
+        LOG_ERROR("onnx_ops: out of memory tracking node results");
+        return false;
+    }
     if (map->n_owned == map->cap_owned) {
         size_t cap     = map->cap_owned ? map->cap_owned * 2 : 64;
         Tensor** grown = (Tensor**)cml_realloc(map->owned, cap * sizeof(Tensor*));
@@ -2313,50 +2321,39 @@ static onnx_op_fn find_op_handler(const char* op_type) {
 }
 
 /**
- * True if @p t belongs to the model (initializer or attribute) or the caller (graph input).
+ * Mark the model's initializer and attribute tensors and the caller's inputs as never claimable.
+ * @param map (TensorMap*)
  * @param g (const CMLONNXGraph*)
- * @param t (const Tensor*)
  * @param inputs (Tensor**)
  * @param num_inputs (int)
  * @return (bool)
  */
-static bool onnx_tensor_is_borrowed(const CMLONNXGraph* g, const Tensor* t, Tensor** inputs,
-                                    int num_inputs) {
-    for (int i = 0; i < num_inputs; i++)
-        if (inputs[i] == t)
-            return true;
-    for (int i = 0; i < g->num_initializers; i++)
-        if (g->initializers[i].tensor == t)
-            return true;
-    for (int i = 0; i < g->num_nodes; i++)
-        for (int a = 0; a < g->nodes[i].num_attrs; a++)
-            if (g->nodes[i].attrs[a].type == CML_ONNX_ATTR_TENSOR &&
-                g->nodes[i].attrs[a].value.tensor == t)
-                return true;
-    return false;
+static bool onnx_mark_borrowed(TensorMap* map, const CMLONNXGraph* g, Tensor** inputs,
+                               int num_inputs) {
+    bool ok = true;
+    for (int i = 0; ok && i < num_inputs; i++)
+        ok = cml_ptr_index_add(&map->claimable, inputs[i], 0);
+    for (int i = 0; ok && i < g->num_initializers; i++)
+        ok = cml_ptr_index_add(&map->claimable, g->initializers[i].tensor, 0);
+    for (int i = 0; ok && i < g->num_nodes; i++)
+        for (int a = 0; ok && a < g->nodes[i].num_attrs; a++)
+            if (g->nodes[i].attrs[a].type == CML_ONNX_ATTR_TENSOR)
+                ok = cml_ptr_index_add(&map->claimable, g->nodes[i].attrs[a].value.tensor, 0);
+    return ok;
 }
 
 /**
- * Free node results that are not outputs or borrowed; an output aliasing one gets its own copy.
- * @param g (const CMLONNXGraph*)
+ * Free node results that are not outputs; an output aliasing one gets its own copy.
  * @param produced (Tensor**)
  * @param n (int)
- * @param inputs (Tensor**)
- * @param num_inputs (int)
  * @param outputs (Tensor**)
  * @param num_outputs (int)
  * @return (void)
  */
-static void onnx_free_intermediates(const CMLONNXGraph* g, Tensor** produced, int n,
-                                    Tensor** inputs, int num_inputs, Tensor** outputs,
-                                    int num_outputs) {
+static void onnx_free_intermediates(Tensor** produced, int n, Tensor** outputs, int num_outputs) {
     for (int i = 0; i < n; i++) {
-        Tensor* t = produced[i];
-        if (!t || onnx_tensor_is_borrowed(g, t, inputs, num_inputs))
-            continue;
-        bool keep = false;
-        for (int j = 0; !keep && j < i; j++)
-            keep = produced[j] == t;
+        Tensor* t      = produced[i];
+        bool keep      = false;
         const char* lo = (const char*)t->data;
         const char* hi = lo ? lo + t->numel * cml_dtype_size(t->dtype) : NULL;
         for (int o = 0; !keep && o < num_outputs; o++) {
@@ -2376,23 +2373,20 @@ static void onnx_free_intermediates(const CMLONNXGraph* g, Tensor** produced, in
 
 /**
  * Give the caller one reference per output slot, retaining borrowed and repeated outputs.
- * @param g (const CMLONNXGraph*)
- * @param inputs (Tensor**)
- * @param num_inputs (int)
+ * @param map (TensorMap*)
  * @param outputs (Tensor**)
  * @param num_outputs (int)
  * @return (void)
  */
-static void onnx_ref_outputs(const CMLONNXGraph* g, Tensor** inputs, int num_inputs,
-                             Tensor** outputs, int num_outputs) {
+static void onnx_ref_outputs(TensorMap* map, Tensor** outputs, int num_outputs) {
     for (int o = 0; o < num_outputs; o++) {
         Tensor* t = outputs[o];
         if (!t)
             continue;
-        bool repeated = false;
-        for (int j = 0; !repeated && j < o; j++)
-            repeated = outputs[j] == t;
-        if (repeated || onnx_tensor_is_borrowed(g, t, inputs, num_inputs))
+        int* claimable = cml_ptr_index_find(&map->claimable, t);
+        if (claimable && *claimable)
+            *claimable = 0;
+        else
             t->ref_count++;
     }
 }
@@ -2434,6 +2428,12 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
     TensorMap mapv = {0};
     TensorMap* map = &mapv;
     int rc         = 0;
+
+    if (!onnx_mark_borrowed(map, g, inputs, num_inputs)) {
+        LOG_ERROR("onnx_ops: out of memory tracking borrowed tensors");
+        rc = -1;
+        goto done;
+    }
 
     for (int i = 0; i < g->num_initializers; i++) {
         if (g->initializers[i].tensor &&
@@ -2512,17 +2512,17 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
     }
 
 done:
-    onnx_free_intermediates(g, map->owned, (int)map->n_owned, inputs, num_inputs, outputs,
+    onnx_free_intermediates(map->owned, (int)map->n_owned, outputs,
                             rc == 0 ? (num_outputs < g->num_outputs ? num_outputs : g->num_outputs)
                                     : 0);
     if (rc != 0)
         for (int i = 0; i < num_outputs; i++)
             outputs[i] = NULL;
     else
-        onnx_ref_outputs(g, inputs, num_inputs, outputs,
-                         num_outputs < g->num_outputs ? num_outputs : g->num_outputs);
+        onnx_ref_outputs(map, outputs, num_outputs < g->num_outputs ? num_outputs : g->num_outputs);
     cml_free(map->owned);
     cml_free(map->entries);
+    cml_ptr_index_reset(&map->claimable);
     return rc;
 }
 

@@ -1283,6 +1283,40 @@ static void test_constant_tensor_attr(void) {
     FREE_MODEL(rr);
 }
 
+/**
+ * Outputs that alias the input, an initializer or one node result each hold their own reference.
+ * @return (void)
+ */
+static void test_aliased_outputs_refcounts(void) {
+    printf("Test: aliased and repeated graph outputs\n");
+    int64_t d2[1] = {2};
+    float wd[2]   = {10.0f, 20.0f};
+    float xd[2]   = {1.0f, 2.0f};
+    Buf w         = init_f32("W", d2, 1, wd, 2);
+    const char *x = "X", *wn = "W", *s = "S";
+    const char* xw[]   = {"X", "W"};
+    const char* ids[]  = {"A", "B", "S", "T", "U"};
+    Buf nodes[5]       = {make_node("Identity", &x, 1, &ids[0], 1, NULL, 0),
+                          make_node("Identity", &wn, 1, &ids[1], 1, NULL, 0),
+                          make_node("Add", xw, 2, &ids[2], 1, NULL, 0),
+                          make_node("Identity", &s, 1, &ids[3], 1, NULL, 0),
+                          make_node("Identity", &s, 1, &ids[4], 1, NULL, 0)};
+    const char* outs[] = {"A", "B", "T", "U", "S", "W", "X"};
+    RunResult rr       = run_model(nodes, 5, &w, 1, d2, 1, xd, outs, 7);
+    float sum[2]       = {11.0f, 22.0f};
+    CHECK("aliased outputs: run", rr.rc == 0);
+    if (rr.rc == 0) {
+        CHECK("aliased outputs: initializer",
+              rr.outs[1] == rr.outs[5] && rr.outs[1]->ref_count == 4);
+        CHECK("aliased outputs: node result",
+              rr.outs[2] == rr.outs[3] && rr.outs[2] == rr.outs[4] && rr.outs[2]->ref_count == 3);
+        CHECK("aliased outputs: values", out_matches(rr.outs[0], xd, 2) &&
+                                             out_matches(rr.outs[1], wd, 2) &&
+                                             out_matches(rr.outs[2], sum, 2));
+    }
+    FREE_MODEL(rr);
+}
+
 int main(void) {
     printf("=== ONNX Import Op Coverage Tests ===\n\n");
 
@@ -1314,6 +1348,7 @@ int main(void) {
     test_bool_initializer_and_attr_reuse();
     test_typed_initializer_fields();
     test_constant_tensor_attr();
+    test_aliased_outputs_refcounts();
 
     return TEST_SUMMARY();
 }

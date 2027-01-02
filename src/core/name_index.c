@@ -1,6 +1,7 @@
 #include "core/name_index.h"
 #include "alloc/cml_allocator.h"
 #include "ops/ir/internal.h"
+#include <stdint.h>
 #include <string.h>
 
 #define NAME_INDEX_MIN 16
@@ -84,4 +85,72 @@ void cml_name_index_sync(CMLNameIndex* index, CMLNameAt name_at, const void* own
 void cml_name_index_reset(CMLNameIndex* index) {
     cml_free(index->slots);
     *index = (CMLNameIndex){0};
+}
+
+/**
+ * Slot holding key, or the empty slot where it would go (capacity is a power of two).
+ * @param slots (CMLPtrSlot*)
+ * @param capacity (size_t)
+ * @param key (const void*)
+ * @return (CMLPtrSlot*)
+ */
+static CMLPtrSlot* ptr_slot(CMLPtrSlot* slots, size_t capacity, const void* key) {
+    uint64_t h = (uint64_t)(uintptr_t)key * 0x9E3779B97F4A7C15ULL;
+    size_t s   = (size_t)(h >> 32) & (capacity - 1);
+    while (slots[s].key && slots[s].key != key)
+        s = (s + 1) & (capacity - 1);
+    return &slots[s];
+}
+
+/**
+ * Value stored for key, or NULL if the key was never added.
+ * @param index (const CMLPtrIndex*)
+ * @param key (const void*)
+ * @return (int*)
+ */
+int* cml_ptr_index_find(const CMLPtrIndex* index, const void* key) {
+    if (!key || !index->capacity)
+        return NULL;
+    CMLPtrSlot* slot = ptr_slot(index->slots, index->capacity, key);
+    return slot->key ? &slot->value : NULL;
+}
+
+/**
+ * Add key with value unless it is NULL or already present; false when out of memory.
+ * @param index (CMLPtrIndex*)
+ * @param key (const void*)
+ * @param value (int)
+ * @return (bool)
+ */
+bool cml_ptr_index_add(CMLPtrIndex* index, const void* key, int value) {
+    if (!key)
+        return true;
+    if ((index->count + 1) * 2 > index->capacity) {
+        size_t capacity   = index->capacity ? index->capacity * 2 : 64;
+        CMLPtrSlot* grown = cml_calloc(capacity, sizeof(CMLPtrSlot));
+        if (!grown)
+            return false;
+        for (size_t i = 0; i < index->capacity; i++)
+            if (index->slots[i].key)
+                *ptr_slot(grown, capacity, index->slots[i].key) = index->slots[i];
+        cml_free(index->slots);
+        index->slots    = grown;
+        index->capacity = capacity;
+    }
+    CMLPtrSlot* slot = ptr_slot(index->slots, index->capacity, key);
+    if (!slot->key) {
+        *slot = (CMLPtrSlot){key, value};
+        index->count++;
+    }
+    return true;
+}
+
+/**
+ * Forget every key and release the table.
+ * @param index (CMLPtrIndex*)
+ * @return (void)
+ */
+void cml_ptr_index_reset(CMLPtrIndex* index) {
+    cml_free(index->slots);
+    *index = (CMLPtrIndex){0};
 }
