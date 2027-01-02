@@ -9,23 +9,75 @@
 #include <string.h>
 
 /**
- * Indices of n values from largest to smallest, ties by smaller index.
+ * Sort key of a value, ascending from the largest; -0 and 0 share a key.
+ * @param v (float)
+ * @return (uint32_t)
+ */
+static uint32_t descending_key(float v) {
+    uint32_t u;
+    v = v == 0.0f ? 0.0f : v;
+    memcpy(&u, &v, sizeof(u));
+    return u >> 31 ? u : ~u & INT32_MAX;
+}
+
+/**
+ * Indices of the values above -INFINITY from largest to smallest, ties by smaller index.
  * @param values (const float*)
  * @param n (int)
+ * @param count (int*) - receives the number of indices
  * @return (CMLSortKey*) - index in each entry's at; to cml_free, NULL when out of memory
  */
-static CMLSortKey* rank_descending(const float* values, int n) {
-    CMLSortKey* keys = cml_malloc(2 * (size_t)n * sizeof(CMLSortKey));
+static CMLSortKey* rank_descending(const float* values, int n, int* count) {
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        m += values[i] != -INFINITY;
+    CMLSortKey* keys = cml_malloc((2 * (size_t)m + 1) * sizeof(CMLSortKey));
     if (!keys)
         return NULL;
-    for (int i = 0; i < n; i++) {
-        float v = values[i] == 0.0f ? 0.0f : values[i];
-        uint32_t u;
-        memcpy(&u, &v, sizeof(u));
-        keys[i] = (CMLSortKey){u >> 31 ? u : ~u & INT32_MAX, (size_t)i};
-    }
-    cml_sort_keys(keys, keys + n, (size_t)n);
+    *count = m;
+    m      = 0;
+    for (int i = 0; i < n; i++)
+        if (values[i] != -INFINITY)
+            keys[m++] = (CMLSortKey){descending_key(values[i]), (size_t)i};
+    cml_sort_keys(keys, keys + m, (size_t)m);
     return keys;
+}
+
+/**
+ * The k-th largest of n values, kept in a heap of the k best keys.
+ * @param values (const float*)
+ * @param n (int)
+ * @param k (int) - in [1, n]
+ * @param out (float*)
+ * @return (bool) - false when out of memory
+ */
+static bool kth_largest(const float* values, int n, int k, float* out) {
+    CMLSortKey* heap = cml_malloc((size_t)k * sizeof(CMLSortKey));
+    if (!heap)
+        return false;
+    for (int i = 0; i < n; i++) {
+        uint32_t key = descending_key(values[i]);
+        int at       = i;
+        if (i < k) {
+            for (; at > 0 && heap[(at - 1) / 2].bits < key; at = (at - 1) / 2)
+                heap[at] = heap[(at - 1) / 2];
+        } else if (key < heap[0].bits) {
+            at = 0;
+            for (int c = 1; c < k; c = 2 * at + 1) {
+                c += c + 1 < k && heap[c + 1].bits > heap[c].bits;
+                if (heap[c].bits <= key)
+                    break;
+                heap[at] = heap[c];
+                at       = c;
+            }
+        } else {
+            continue;
+        }
+        heap[at] = (CMLSortKey){key, (size_t)i};
+    }
+    *out = values[heap[0].at];
+    cml_free(heap);
+    return true;
 }
 
 /**
@@ -33,19 +85,20 @@ static CMLSortKey* rank_descending(const float* values, int n) {
  * @param logits (float*)
  * @param probs (const float*)
  * @param ranked (const CMLSortKey*)
+ * @param ranked_n (int) - entries in ranked; the other logits are already -INFINITY
  * @param n (int)
  * @param threshold (float)
  * @return (int) - number of logits kept
  */
-static int mask_cumprob_tail(float* logits, const float* probs, const CMLSortKey* ranked, int n,
-                             float threshold) {
+static int mask_cumprob_tail(float* logits, const float* probs, const CMLSortKey* ranked,
+                             int ranked_n, int n, float threshold) {
     float cum = 0.0f;
     int kept  = 0;
-    while (kept < n && !(cum >= threshold))
+    while (kept < ranked_n && !(cum >= threshold))
         cum += probs[ranked[kept++].at];
-    for (int r = kept; r < n; r++)
+    for (int r = kept; r < ranked_n; r++)
         logits[ranked[r].at] = -INFINITY;
-    return kept;
+    return cum >= threshold ? kept : n;
 }
 
 void cml_logits_temperature(float* logits, int n, float temperature) {
@@ -78,11 +131,9 @@ int cml_logits_top_k(float* logits, int n, int k) {
         return 0;
     if (k <= 0 || k >= n)
         return n;
-    CMLSortKey* ranked = rank_descending(logits, n);
-    if (!ranked)
+    float threshold;
+    if (!kth_largest(logits, n, k, &threshold))
         return n;
-    float threshold = logits[ranked[k - 1].at];
-    cml_free(ranked);
     int kept = 0;
     for (int i = 0; i < n; i++) {
         if (logits[i] < threshold)
@@ -100,11 +151,12 @@ int cml_logits_top_p(float* logits, int n, float top_p) {
         return n;
 
     float* probs       = (float*)cml_malloc((size_t)n * sizeof(float));
-    CMLSortKey* ranked = rank_descending(logits, n);
+    int ranked_n       = 0;
+    CMLSortKey* ranked = rank_descending(logits, n, &ranked_n);
     int kept           = n;
     if (probs && ranked) {
         cml_softmax_row_temp(logits, n, 1.0f, probs);
-        kept = mask_cumprob_tail(logits, probs, ranked, n, top_p);
+        kept = mask_cumprob_tail(logits, probs, ranked, ranked_n, n, top_p);
     }
     cml_free(probs);
     cml_free(ranked);
@@ -217,6 +269,7 @@ int cml_logits_typical(float* logits, int n, float typical_p) {
     float* probs       = (float*)cml_malloc((size_t)n * sizeof(float));
     float* score       = (float*)cml_malloc((size_t)n * sizeof(float));
     CMLSortKey* ranked = NULL;
+    int ranked_n       = 0;
     int kept           = n;
     if (probs && score) {
         cml_softmax_row_temp(logits, n, 1.0f, probs);
@@ -227,10 +280,10 @@ int cml_logits_typical(float* logits, int n, float typical_p) {
                 entropy -= probs[i] * score[i];
         for (int i = 0; i < n; i++)
             score[i] = -fabsf((probs[i] > 0.0f ? -score[i] : 1e30f) - entropy);
-        ranked = rank_descending(score, n);
+        ranked = rank_descending(score, n, &ranked_n);
     }
     if (ranked)
-        kept = mask_cumprob_tail(logits, probs, ranked, n, typical_p);
+        kept = mask_cumprob_tail(logits, probs, ranked, ranked_n, n, typical_p);
     cml_free(probs);
     cml_free(score);
     cml_free(ranked);
