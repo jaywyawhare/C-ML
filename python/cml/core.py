@@ -731,41 +731,50 @@ class Tensor:
         b = o.reshape(1, o.numel)
         return a * b
 
-    def sum(self, dim=-1, keepdim=False):
+    def _axis(self, dim):
+        """C axis for ``dim``: -1 (all) when None, else the non-negative axis."""
+        if dim is None:
+            return -1
+        axis = dim + self.ndim if dim < 0 else dim
+        if not 0 <= axis < self.ndim:
+            raise IndexError(f"dim {dim} out of range for a {self.ndim}-d tensor")
+        return axis
+
+    def sum(self, dim=None, keepdim=False):
         """Sum over ``dim`` (torch.Tensor.sum)."""
-        return Tensor(lib.cml_sum(self._tensor, dim, keepdim))
+        return Tensor(lib.cml_sum(self._tensor, self._axis(dim), keepdim))
 
-    def mean(self, dim=-1, keepdim=False):
+    def mean(self, dim=None, keepdim=False):
         """Arithmetic mean over ``dim`` (torch.Tensor.mean)."""
-        return Tensor(lib.cml_mean(self._tensor, dim, keepdim))
+        return Tensor(lib.cml_mean(self._tensor, self._axis(dim), keepdim))
 
-    def max(self, dim=-1, keepdim=False):
+    def max(self, dim=None, keepdim=False):
         """Maximum values over ``dim`` (torch.Tensor.max; values only)."""
-        return Tensor(lib.cml_max(self._tensor, dim, keepdim))
+        return Tensor(lib.cml_max(self._tensor, self._axis(dim), keepdim))
 
-    def min(self, dim=-1, keepdim=False):
+    def min(self, dim=None, keepdim=False):
         """Minimum values over ``dim`` (torch.Tensor.min; values only)."""
-        return Tensor(lib.cml_min(self._tensor, dim, keepdim))
+        return Tensor(lib.cml_min(self._tensor, self._axis(dim), keepdim))
 
     def prod(self, dim=-1, keepdim=False):
         """Product over ``dim`` (torch.Tensor.prod)."""
         return Tensor(lib.cml_prod(self._tensor, dim, keepdim))
 
-    def argmax(self, dim=-1):
+    def argmax(self, dim=None):
         """Indices of the maxima along ``dim`` (torch.Tensor.argmax)."""
-        return Tensor(lib.cml_argmax(self._tensor, dim))
+        return Tensor(lib.cml_argmax(self._tensor, self._axis(dim)))
 
-    def argmin(self, dim=-1):
+    def argmin(self, dim=None):
         """Indices of the minima along ``dim`` (torch.Tensor.argmin)."""
-        return Tensor(lib.cml_argmin(self._tensor, dim))
+        return Tensor(lib.cml_argmin(self._tensor, self._axis(dim)))
 
-    def var(self, dim=-1, unbiased=True, keepdim=False):
+    def var(self, dim=None, unbiased=True, keepdim=False):
         """Variance over ``dim`` (torch.Tensor.var); ``unbiased`` uses Bessel's N-1."""
-        return Tensor(lib.cml_var(self._tensor, dim, unbiased, keepdim))
+        return Tensor(lib.cml_var(self._tensor, self._axis(dim), unbiased, keepdim))
 
-    def std(self, dim=-1, unbiased=True, keepdim=False):
+    def std(self, dim=None, unbiased=True, keepdim=False):
         """Standard deviation over ``dim`` (torch.Tensor.std)."""
-        return Tensor(lib.cml_std(self._tensor, dim, unbiased, keepdim))
+        return Tensor(lib.cml_std(self._tensor, self._axis(dim), unbiased, keepdim))
 
     def softmax(self, dim=1):
         """Softmax along ``dim`` (torch.Tensor.softmax)."""

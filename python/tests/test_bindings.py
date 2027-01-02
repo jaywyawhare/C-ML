@@ -471,3 +471,15 @@ def test_integer_array_indexing_matches_numpy(idx):
         want = np.zeros_like(a)
         np.add.at(want, idx, 1.0)
         np.testing.assert_array_equal(x.grad.numpy(), want)
+
+
+@pytest.mark.parametrize("name", ["sum", "mean", "max", "min", "argmax", "argmin"])
+def test_negative_dim_is_an_axis_not_all(name):
+    x = np.arange(1, 13, dtype=np.float32).reshape(3, 4)
+    t = cml.Tensor.from_numpy(x)
+    ref = {"max": np.max, "min": np.min}.get(name, getattr(np, name, None))
+    np.testing.assert_allclose(getattr(t, name)(-1).numpy(), ref(x, axis=-1))
+    np.testing.assert_allclose(getattr(t, name)(-2).numpy(), ref(x, axis=-2))
+    np.testing.assert_allclose(getattr(t, name)().numpy().reshape(()), ref(x))
+    with pytest.raises(IndexError):
+        getattr(t, name)(2)
