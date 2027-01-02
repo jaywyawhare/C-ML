@@ -131,6 +131,7 @@ static void load_cblas_functions(CMLBlasContext* ctx) {
     ctx->cblas_zgemm = LIB_SYM(ctx->lib_handle, "cblas_zgemm");
     ctx->cblas_dtrsm = LIB_SYM(ctx->lib_handle, "cblas_dtrsm");
     ctx->dgetrf_     = LIB_SYM(ctx->lib_handle, "dgetrf_");
+    ctx->dsyevd_     = LIB_SYM(ctx->lib_handle, "dsyevd_");
 
     if (!ctx->cblas_sgemm)
         ctx->sgemm_ = LIB_SYM(ctx->lib_handle, "sgemm_");
@@ -765,6 +766,30 @@ int cml_blas_dtrsm(const double* a, double* b, int n, int k, bool upper, bool un
                      b, k);
     product_end();
     return 0;
+}
+
+/** Ascending eigenvalues w and column-major eigenvectors over symmetric a; 0 on success. */
+int cml_blas_dsyevd(double* a, double* w, int n) {
+    CMLBlasContext* ctx = cml_blas_get_context();
+    if (!ctx || !ctx->dsyevd_)
+        return -1;
+    int info = 0, query = -1, iwant = 0;
+    double want = 0.0;
+    ctx->dsyevd_("V", "L", &n, a, &n, w, &want, &query, &iwant, &query, &info, 1, 1);
+    int lwork = (int)want, liwork = iwant;
+    double* work = info ? NULL : cml_malloc((size_t)lwork * sizeof(double));
+    int* iwork   = info ? NULL : cml_malloc((size_t)liwork * sizeof(int));
+    if (work && iwork) {
+        bool held = cml_blas_serial_begin(ctx);
+        ctx->dsyevd_("V", "L", &n, a, &n, w, work, &lwork, iwork, &liwork, &info, 1, 1);
+        if (held)
+            cml_blas_serial_end(ctx);
+    } else {
+        info = -1;
+    }
+    cml_free(work);
+    cml_free(iwork);
+    return info;
 }
 
 /**

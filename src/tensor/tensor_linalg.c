@@ -12,6 +12,7 @@
 #include <string.h>
 
 #define LAPACK_MIN_ORDER 64
+#define LAPACK_MIN_SPECTRAL 32
 
 /** True when all n entries of x are finite. */
 static bool all_finite(const double* x, size_t n) {
@@ -1134,6 +1135,15 @@ EigResult tensor_eigh(Tensor* a) {
         for (int j = 0; j < i; j++)
             A[(size_t)i * n + j] = A[(size_t)j * n + i] =
                 0.5 * (A[(size_t)i * n + j] + A[(size_t)j * n + i]);
+    if (ok && n >= LAPACK_MIN_SPECTRAL && all_finite(A, (size_t)n * n)) {
+        memcpy(V, A, (size_t)n * n * sizeof(double));
+        if (cml_blas_dsyevd(V, w, n) == 0) {
+            memcpy(R, V, (size_t)n * n * sizeof(double));
+            for (int i = 0; i < n; i++)
+                A[(size_t)i * (n + 1)] = w[i];
+            moved = false;
+        }
+    }
     for (int sweep = 0; ok && moved && sweep < 100; sweep++)
         moved = jacobi_sweep(A, R, n, rot, idx);
     cml_free(rot);

@@ -45,6 +45,9 @@ typedef struct CMLBlasContext {
     void (*cblas_dtrsm)(int Order, int Side, int Uplo, int TransA, int Diag, int M, int N,
                         double alpha, const double* A, int lda, double* B, int ldb);
     void (*dgetrf_)(const int* m, const int* n, double* a, const int* lda, int* ipiv, int* info);
+    void (*dsyevd_)(const char* jobz, const char* uplo, const int* n, double* a, const int* lda,
+                    double* w, double* work, const int* lwork, int* iwork, const int* liwork,
+                    int* info, size_t jobz_len, size_t uplo_len);
 
     void (*ilp64_sgemm)(int64_t Order, int64_t TransA, int64_t TransB, int64_t M, int64_t N,
                         int64_t K, float alpha, const float* A, int64_t lda, const float* B,
@@ -239,6 +242,9 @@ int cml_blas_dgetrf(double* a, int n, int* ipiv);
 
 /** Row-major triangular solve of [n, n] A against [n, k] B in place; -1 without BLAS. */
 int cml_blas_dtrsm(const double* a, double* b, int n, int k, bool upper, bool unit);
+
+/** Ascending eigenvalues w and column-major eigenvectors over symmetric a; 0 on success. */
+int cml_blas_dsyevd(double* a, double* w, int n);
 
 const char* cml_blas_get_library_name(CMLBlasContext* ctx);
 
