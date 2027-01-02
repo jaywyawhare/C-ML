@@ -48,6 +48,9 @@ typedef struct CMLBlasContext {
     void (*dsyevd_)(const char* jobz, const char* uplo, const int* n, double* a, const int* lda,
                     double* w, double* work, const int* lwork, int* iwork, const int* liwork,
                     int* info, size_t jobz_len, size_t uplo_len);
+    void (*dgesdd_)(const char* jobz, const int* m, const int* n, double* a, const int* lda,
+                    double* s, double* u, const int* ldu, double* vt, const int* ldvt, double* work,
+                    const int* lwork, int* iwork, int* info, size_t jobz_len);
 
     void (*ilp64_sgemm)(int64_t Order, int64_t TransA, int64_t TransB, int64_t M, int64_t N,
                         int64_t K, float alpha, const float* A, int64_t lda, const float* B,
@@ -245,6 +248,9 @@ int cml_blas_dtrsm(const double* a, double* b, int n, int k, bool upper, bool un
 
 /** Ascending eigenvalues w and column-major eigenvectors over symmetric a; 0 on success. */
 int cml_blas_dsyevd(double* a, double* w, int n);
+
+/** Thin SVD of column-major [m, n] a, which is destroyed; 0 on success. */
+int cml_blas_dgesdd(double* a, int m, int n, double* s, double* u, double* vt);
 
 const char* cml_blas_get_library_name(CMLBlasContext* ctx);
 

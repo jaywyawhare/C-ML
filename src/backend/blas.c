@@ -132,6 +132,7 @@ static void load_cblas_functions(CMLBlasContext* ctx) {
     ctx->cblas_dtrsm = LIB_SYM(ctx->lib_handle, "cblas_dtrsm");
     ctx->dgetrf_     = LIB_SYM(ctx->lib_handle, "dgetrf_");
     ctx->dsyevd_     = LIB_SYM(ctx->lib_handle, "dsyevd_");
+    ctx->dgesdd_     = LIB_SYM(ctx->lib_handle, "dgesdd_");
 
     if (!ctx->cblas_sgemm)
         ctx->sgemm_ = LIB_SYM(ctx->lib_handle, "sgemm_");
@@ -782,6 +783,31 @@ int cml_blas_dsyevd(double* a, double* w, int n) {
     if (work && iwork) {
         bool held = cml_blas_serial_begin(ctx);
         ctx->dsyevd_("V", "L", &n, a, &n, w, work, &lwork, iwork, &liwork, &info, 1, 1);
+        if (held)
+            cml_blas_serial_end(ctx);
+    } else {
+        info = -1;
+    }
+    cml_free(work);
+    cml_free(iwork);
+    return info;
+}
+
+/** Thin SVD of column-major [m, n] a, which is destroyed; 0 on success. */
+int cml_blas_dgesdd(double* a, int m, int n, double* s, double* u, double* vt) {
+    CMLBlasContext* ctx = cml_blas_get_context();
+    if (!ctx || !ctx->dgesdd_)
+        return -1;
+    int k = m < n ? m : n, info = 0, query = -1;
+    double want = 0.0;
+    int* iwork  = cml_malloc((size_t)k * 8 * sizeof(int));
+    if (iwork)
+        ctx->dgesdd_("S", &m, &n, a, &m, s, u, &m, vt, &k, &want, &query, iwork, &info, 1);
+    int lwork    = (int)want;
+    double* work = iwork && !info ? cml_malloc((size_t)lwork * sizeof(double)) : NULL;
+    if (work) {
+        bool held = cml_blas_serial_begin(ctx);
+        ctx->dgesdd_("S", &m, &n, a, &m, s, u, &m, vt, &k, work, &lwork, iwork, &info, 1);
         if (held)
             cml_blas_serial_end(ctx);
     } else {

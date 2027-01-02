@@ -697,6 +697,11 @@ static double leading_sign(const double* a, int n) {
  */
 static double gap_inverse(double a, double b) { return a == b ? 0.0 : 1.0 / (b - a); }
 
+/** Magnitude under which LAPACK-sized spectra are rounding noise; 0 below that size. */
+static double noise_level(double largest, int order) {
+    return order >= LAPACK_MIN_SPECTRAL ? fabs(largest) * order * DBL_EPSILON : 0.0;
+}
+
 /**
  * Reduced one-sided Jacobi SVD of an [m, n] host matrix: U [m, k], S [k] descending, V [n, k].
  * @param a (const double*)
@@ -727,6 +732,30 @@ static double leading_sign_col(const double* V, int rows, int k, int j) {
     return top < 0.0 ? -1.0 : 1.0;
 }
 
+/** host_svd through LAPACK dgesdd with the same sign convention; false when it cannot. */
+static bool lapack_svd(const double* a, int m, int n, double* U, double* S, double* V) {
+    int k = m < n ? m : n;
+    if (k < LAPACK_MIN_SPECTRAL || !all_finite(a, (size_t)m * n))
+        return false;
+    double* work = cml_malloc((size_t)m * n * sizeof(double));
+    double* vc   = cml_malloc((size_t)n * k * sizeof(double));
+    bool ok      = work && vc;
+    if (ok) {
+        memcpy(work, a, (size_t)m * n * sizeof(double));
+        ok = cml_blas_dgesdd(work, n, m, S, vc, U) == 0;
+    }
+    for (int j = 0; ok && j < k; j++) {
+        double sign = leading_sign(vc + (size_t)j * n, n);
+        for (int i = 0; i < n; i++)
+            V[(size_t)i * k + j] = sign * vc[(size_t)j * n + i];
+        for (int i = 0; i < m; i++)
+            U[(size_t)i * k + j] *= sign;
+    }
+    cml_free(work);
+    cml_free(vc);
+    return ok;
+}
+
 /**
  * Reduced SVD; wide matrices run Jacobi on the transpose so the iteration is over min(m, n).
  * @param a (const double*)
@@ -738,6 +767,8 @@ static double leading_sign_col(const double* V, int rows, int k, int j) {
  * @return (bool)
  */
 static bool host_svd(const double* a, int m, int n, double* U, double* S, double* V) {
+    if (lapack_svd(a, m, n, U, S, V))
+        return true;
     if (m < n) {
         int k      = m;
         double* at = cml_malloc((size_t)n * (size_t)m * sizeof(double));
@@ -872,13 +903,16 @@ SVDResult tensor_svd(Tensor* a) {
             for (int j = 0; j < k; j++)
                 Vt[(size_t)j * n + i] = V[(size_t)i * k + j];
         if (num_wants_grad(a)) {
+            double noise = noise_level(S[0], m > n ? m : n);
             for (int i = 0; i < k; i++)
                 for (int j = 0; j < k; j++)
-                    F[(size_t)i * k + j] = gap_inverse(S[i] * S[i], S[j] * S[j]);
+                    F[(size_t)i * k + j] = S[i] <= noise && S[j] <= noise
+                                               ? 0.0
+                                               : gap_inverse(S[i] * S[i], S[j] * S[j]);
             Tensor *d = num_tangent(a), *f = num_const(F, ks, 2, a), *s = num_const(S, row, 2, a);
             Tensor *u = num_const(U, us, 2, a), *v = num_const(V, vs, 2, a);
             for (int i = 0; i < k; i++)
-                F[i] = S[i] > 1e-300 ? 1.0 / S[i] : 0.0;
+                F[i] = S[i] > fmax(noise, 1e-300) ? 1.0 / S[i] : 0.0;
             Tensor* si = num_const(F, row, 2, a);
             Tensor* p  = uop_matmul(uop_matmul(num_t(u), d), v);
             out.U      = uop_add(u, svd_side(u, v, d, p, f, s, si));
@@ -1160,9 +1194,11 @@ EigResult tensor_eigh(Tensor* a) {
             V[(size_t)i * n + j] = sign * R[(size_t)idx[j] * n + i];
     }
     if (ok && num_wants_grad(a)) {
+        double noise = noise_level(fmax(fabs(w[0]), fabs(w[n - 1])), n);
         for (int i = 0; i < n; i++)
             for (int j = 0; j < n; j++)
-                R[(size_t)i * n + j] = gap_inverse(w[i], w[j]);
+                R[(size_t)i * n + j] =
+                    fabs(w[i]) <= noise && fabs(w[j]) <= noise ? 0.0 : gap_inverse(w[i], w[j]);
         Tensor *d = num_tangent(a), *v = num_const(V, shape, 2, a);
         Tensor* ds  = d ? num_scale(uop_add(d, num_t(d)), 0.5) : NULL;
         Tensor* s   = uop_matmul(uop_matmul(num_t(v), ds), v);
