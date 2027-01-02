@@ -647,27 +647,34 @@ static Tensor* cml_inplace_binary(Tensor* a, Tensor* b, CMLInplaceKind k) {
             break;
         }
     } else {
-        for (size_t i = 0; i < an; i++) {
-            size_t rem = i, bi = 0;
-            for (int d = a->ndim - 1; d >= 0; d--) {
+        size_t len = (size_t)a->shape[a->ndim - 1], step = bstride[a->ndim - 1];
+        for (size_t row = 0; row * len < an; row++) {
+            size_t rem = row, bi = 0;
+            for (int d = a->ndim - 2; d >= 0; d--) {
                 bi += (rem % (size_t)a->shape[d]) * bstride[d];
                 rem /= (size_t)a->shape[d];
             }
-            float bv = bd[bi];
+            float* restrict out = ad + row * len;
+            const float* in     = bd + bi;
+#define IP_ROW(OP)                                                                                 \
+    if (step)                                                                                      \
+        for (size_t i = 0; i < len; i++)                                                           \
+            out[i] OP in[i];                                                                       \
+    else                                                                                           \
+        for (size_t i = 0; i < len; i++)                                                           \
+            out[i] OP in[0];                                                                       \
+    break;
             switch (k) {
             case CML_IP_ADD:
-                ad[i] += bv;
-                break;
+                IP_ROW(+=)
             case CML_IP_SUB:
-                ad[i] -= bv;
-                break;
+                IP_ROW(-=)
             case CML_IP_MUL:
-                ad[i] *= bv;
-                break;
+                IP_ROW(*=)
             case CML_IP_DIV:
-                ad[i] /= bv;
-                break;
+                IP_ROW(/=)
             }
+#undef IP_ROW
         }
     }
     tensor_free(btmp);
