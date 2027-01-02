@@ -209,6 +209,59 @@ static const char* g_ocl_kernel_src =
     "    }\n"
     "}\n"
 
+    "__attribute__((intel_reqd_sub_group_size(8)))\n"
+    "__kernel void matmul_any(__global const float* restrict A, __global const float* restrict B,\n"
+    "                         __global float* restrict C, int M, int N, int K) {\n"
+    "    int tidC = get_local_id(0), tidR = get_local_id(1);\n"
+    "    int gidR = get_group_id(1) * 128, gidC = get_group_id(0) * 128;\n"
+    "    __local float As_T[16][129];\n"
+    "    __local float Bs[16][129];\n"
+    "    float8 acc[8];\n"
+    "    for (int i = 0; i < 8; i++) acc[i] = (float8)(0.0f);\n"
+    "    int tid = tidR * 16 + tidC;\n"
+    "    for (int tK = 0; tK < K; tK += 16) {\n"
+    "        for (int l = 0; l < 2; l++) {\n"
+    "            int idx = tid + l * 256;\n"
+    "            int lr = idx >> 2, c = (idx & 3) * 4, row = gidR + lr, k0 = tK + c;\n"
+    "            float4 v = (float4)(0.0f);\n"
+    "            if (row < M && k0 < K) {\n"
+    "                __global const float* p = A + (size_t)row * K + k0;\n"
+    "                if (k0 + 4 <= K) v = vload4(0, p);\n"
+    "                else { v.x = p[0]; if (k0 + 1 < K) v.y = p[1]; if (k0 + 2 < K) v.z = p[2]; }\n"
+    "            }\n"
+    "            As_T[c][lr] = v.x; As_T[c+1][lr] = v.y; As_T[c+2][lr] = v.z; As_T[c+3][lr] = "
+    "v.w;\n"
+    "            lr = idx >> 5; c = (idx & 31) * 4; row = tK + lr; k0 = gidC + c;\n"
+    "            v = (float4)(0.0f);\n"
+    "            if (row < K && k0 < N) {\n"
+    "                __global const float* p = B + (size_t)row * N + k0;\n"
+    "                if (k0 + 4 <= N) v = vload4(0, p);\n"
+    "                else { v.x = p[0]; if (k0 + 1 < N) v.y = p[1]; if (k0 + 2 < N) v.z = p[2]; }\n"
+    "            }\n"
+    "            vstore4(v, 0, &Bs[lr][c]);\n"
+    "        }\n"
+    "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "        int ke = min(16, K - tK);\n"
+    "        for (int k = 0; k < ke; k++) {\n"
+    "            float8 a = vload8(0, &As_T[k][tidR * 8]), b = vload8(0, &Bs[k][tidC * 8]);\n"
+    "            acc[0] = mad(a.s0, b, acc[0]); acc[1] = mad(a.s1, b, acc[1]);\n"
+    "            acc[2] = mad(a.s2, b, acc[2]); acc[3] = mad(a.s3, b, acc[3]);\n"
+    "            acc[4] = mad(a.s4, b, acc[4]); acc[5] = mad(a.s5, b, acc[5]);\n"
+    "            acc[6] = mad(a.s6, b, acc[6]); acc[7] = mad(a.s7, b, acc[7]);\n"
+    "        }\n"
+    "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "    }\n"
+    "    int c0 = gidC + tidC * 8;\n"
+    "    for (int i = 0; i < 8; i++) {\n"
+    "        int row = gidR + tidR * 8 + i;\n"
+    "        if (row >= M || c0 >= N) continue;\n"
+    "        __global float* o = C + (size_t)row * N + c0;\n"
+    "        if (c0 + 8 <= N) vstore8(acc[i], 0, o);\n"
+    "        else { float t[8]; vstore8(acc[i], 0, t); for (int j = 0; c0 + j < N; j++) o[j] = "
+    "t[j]; }\n"
+    "    }\n"
+    "}\n"
+
     "__kernel void ew_relu(__global const float* x, __global float* out, int n) {\n"
     "    int i = get_global_id(0);\n"
     "    /* `x < 0 ? 0 : x`, not `x > 0 ? x : 0`: an ordered compare is false for\n"
@@ -1058,6 +1111,7 @@ int cml_opencl_ir_backend_init(CMLOpenCLIRBackend* b) {
     GET_KERNEL(k_matmul, "matmul");
     GET_KERNEL(k_matmul_fused_bias_relu, "matmul_fused_bias_relu");
     GET_KERNEL(k_matmul_naive, "matmul_naive");
+    GET_KERNEL(k_matmul_any, "matmul_any");
     GET_KERNEL(k_add, "ew_add");
     GET_KERNEL(k_sub, "ew_sub");
     GET_KERNEL(k_mul, "ew_mul");
@@ -1129,6 +1183,7 @@ void cml_opencl_ir_backend_free(CMLOpenCLIRBackend* b) {
     REL_KERNEL(k_matmul);
     REL_KERNEL(k_matmul_fused_bias_relu);
     REL_KERNEL(k_matmul_naive);
+    REL_KERNEL(k_matmul_any);
     REL_KERNEL(k_add);
     REL_KERNEL(k_sub);
     REL_KERNEL(k_mul);
@@ -1203,10 +1258,17 @@ static int ocl_matmul_2d(CMLOpenCLIRBackend* b, int M, int N, int K, cl_mem buf_
         }
     }
 
+    bool tiled = (int64_t)M * N * K >= 65536;
     if ((M % 128) == 0 && (N % 128) == 0 && (K % 16) == 0) {
         kernel    = b->k_matmul;
         global[0] = (size_t)(N / 128) * 16;
         global[1] = (size_t)(M / 128) * 16;
+        local[0]  = 16;
+        local[1]  = 16;
+    } else if (tiled) {
+        kernel    = b->k_matmul_any;
+        global[0] = (size_t)((N + 127) / 128) * 16;
+        global[1] = (size_t)((M + 127) / 128) * 16;
         local[0]  = 16;
         local[1]  = 16;
     } else {
@@ -1225,7 +1287,7 @@ static int ocl_matmul_2d(CMLOpenCLIRBackend* b, int M, int N, int K, cl_mem buf_
     clSetKernelArg(kernel, 5, sizeof(int), &K);
 
     cl_int err;
-    if ((M % 128) == 0 && (N % 128) == 0 && (K % 16) == 0) {
+    if (local[0]) {
         err = clEnqueueNDRangeKernel(b->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
     } else {
         err = clEnqueueNDRangeKernel(b->queue, kernel, 2, NULL, global, NULL, 0, NULL, NULL);

@@ -1254,8 +1254,8 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
         P[0]     = M;
         P[1]     = N;
         P[2]     = K;
-        gx       = (N + 15u) / 16u;
-        gy       = (M + 15u) / 16u;
+        gx       = (N + 127u) / 128u;
+        gy       = (M + 127u) / 128u;
         spv      = VK_SPV_MATMUL;
         spv_size = VK_SPV_MATMUL_SIZE;
         num_bufs = 4;

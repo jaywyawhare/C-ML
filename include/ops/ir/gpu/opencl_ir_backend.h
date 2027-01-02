@@ -78,6 +78,7 @@ typedef struct CMLOpenCLIRBackend {
     uint32_t max_compute_units;
 
     cl_kernel k_matmul_naive;
+    cl_kernel k_matmul_any;
     cl_kernel k_matmul;
     cl_kernel k_matmul_fused_bias_relu;
     cl_kernel k_add;
