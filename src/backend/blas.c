@@ -170,8 +170,10 @@ static int default_thread_count(void) {
     return ncpus > 1 ? ncpus / 2 : 1;
 }
 
+#define OPENBLAS_OPENMP 2
+
 /**
- * Detect MKL, OpenBLAS or BLIS and set its thread count unless its environment variable is set.
+ * Detect MKL, OpenBLAS or BLIS and set its thread count; OpenMP OpenBLAS needs it set explicitly.
  * @param ctx (CMLBlasContext*)
  * @return (void)
  */
@@ -199,7 +201,14 @@ static void tune_blas_threading(CMLBlasContext* ctx) {
 
     void (*openblas_set)(int) = LIB_SYM(ctx->lib_handle, "openblas_set_num_threads");
     if (openblas_set) {
-        if (!getenv("OPENBLAS_NUM_THREADS") && !getenv("OMP_NUM_THREADS")) {
+        int (*parallel)(void) = LIB_SYM(ctx->lib_handle, "openblas_get_parallel");
+        bool openmp           = parallel && parallel() == OPENBLAS_OPENMP;
+        const char* env       = getenv("OPENBLAS_NUM_THREADS");
+        if (!env)
+            env = getenv("OMP_NUM_THREADS");
+        if (openmp && env && atoi(env) > 0)
+            ctx->max_threads = ctx->cur_threads = ctx->live_threads = atoi(env);
+        if (openmp || !env) {
             openblas_set(ctx->max_threads);
             ctx->auto_threads = true;
         }
