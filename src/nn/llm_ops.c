@@ -14,6 +14,7 @@
 #include "alloc/cml_allocator.h"
 #include "cml.h"
 #include "ops/simd_math.h"
+#include "ops/simd_utils.h"
 #include "ops/uops_internal.h"
 #include "tensor/numeric_internal.h"
 #include "backend/threadpool.h"
@@ -79,7 +80,7 @@ void cml_softmax_row_temp(const float* in, int n, float t, float* out) {
  * @param n (int)
  * @return (float)
  */
-float cml_attn_dot(const float* a, const float* b, int n) {
+CML_SIMD_CLONES float cml_attn_dot(const float* a, const float* b, int n) {
     enum { LANES = 8 };
     float lane[LANES] = {0}, sum = 0.0f;
     int i = 0;
@@ -103,8 +104,8 @@ float cml_attn_dot(const float* a, const float* b, int n) {
  * @param out (float*)
  * @return (void)
  */
-void cml_attn_mix_rows(const float* w, const float* rows, size_t stride, int n, int dim,
-                       float* restrict out) {
+CML_SIMD_CLONES void cml_attn_mix_rows(const float* w, const float* rows, size_t stride, int n,
+                                       int dim, float* restrict out) {
     int i = 0;
     for (; i + 4 <= n; i += 4) {
         const float *a = rows + (size_t)i * stride, *b = a + stride, *c = b + stride,
@@ -518,17 +519,15 @@ static void gqa_rows_task(void* data, size_t start, size_t end) {
                 s += -j->alibi[h] * (float)(last - sk);
             scores[sk] = s;
         }
-        for (int sk = seen; sk < nk; sk++)
-            scores[sk] = -1e9f;
-        for (int sk = sink; cfg->window_size > 0 && sk < nk; sk++)
+        for (int sk = sink; cfg->window_size > 0 && sk < seen; sk++)
             if (abs(last - sk) >= cfg->window_size)
                 scores[sk] = -1e9f;
         const float* mask = j->mask ? j->mask + b * j->mask_bs + sq * j->mask_rs : NULL;
-        for (int sk = 0; mask && sk < nk; sk++)
+        for (int sk = 0; mask && sk < seen; sk++)
             if (mask[sk] == 0.0f)
                 scores[sk] = -1e9f;
-        cml_softmax_rows_inplace(scores, 1, nk);
-        cml_attn_mix_rows(scores, j->v + kv_at, stride, nk, D, j->out + q_at);
+        cml_softmax_rows_inplace(scores, 1, seen);
+        cml_attn_mix_rows(scores, j->v + kv_at, stride, seen, D, j->out + q_at);
     }
     cml_free(scores);
 }
@@ -1268,15 +1267,9 @@ static float* moe_gate_probs(const float* in_data, const float* gate_w, int tota
     if (!probs)
         return NULL;
 
-    for (int t = 0; t < total_tokens; t++) {
-        for (int e = 0; e < num_experts; e++) {
-            float sum = 0.0f;
-            for (int d = 0; d < input_dim; d++) {
-                sum += in_data[t * input_dim + d] * gate_w[d * num_experts + e];
-            }
-            probs[t * num_experts + e] = sum;
-        }
-    }
+    for (int t = 0; t < total_tokens; t++)
+        cml_attn_mix_rows(in_data + (size_t)t * input_dim, gate_w, (size_t)num_experts, input_dim,
+                          num_experts, probs + (size_t)t * num_experts);
 
     cml_softmax_rows_inplace(probs, total_tokens, num_experts);
     return probs;
@@ -1415,21 +1408,15 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
             if (!w1_data || !w2_data)
                 continue;
 
-            for (int h = 0; h < hidden_dim; h++) {
-                float sum = 0.0f;
-                for (int d = 0; d < input_dim; d++) {
-                    sum += token_in[d] * w1_data[d * hidden_dim + h];
-                }
-                expert_hidden[h] = sum > 0.0f ? sum : 0.0f;
-            }
+            memset(expert_hidden, 0, (size_t)hidden_dim * sizeof(float));
+            cml_attn_mix_rows(token_in, w1_data, (size_t)hidden_dim, input_dim, hidden_dim,
+                              expert_hidden);
+            for (int h = 0; h < hidden_dim; h++)
+                expert_hidden[h] = expert_hidden[h] > 0.0f ? expert_hidden[h] : 0.0f;
 
-            for (int d = 0; d < input_dim; d++) {
-                float sum = 0.0f;
-                for (int h = 0; h < hidden_dim; h++) {
-                    sum += expert_hidden[h] * w2_data[h * input_dim + d];
-                }
-                expert_out[d] = sum;
-            }
+            memset(expert_out, 0, (size_t)input_dim * sizeof(float));
+            cml_attn_mix_rows(expert_hidden, w2_data, (size_t)input_dim, hidden_dim, input_dim,
+                              expert_out);
 
             for (int d = 0; d < input_dim; d++) {
                 token_out[d] += weight * expert_out[d];
@@ -1690,6 +1677,67 @@ void cml_tokenizer_free(CMLTokenizer* tok) {
     cml_free(tok);
 }
 
+typedef struct {
+    double rank;
+    int left;
+    int right;
+    int left_len;
+    int right_len;
+} BPEHeapItem;
+
+/**
+ * True when heap item x should pop before y (lower rank, then leftmost position).
+ * @param x (const BPEHeapItem*)
+ * @param y (const BPEHeapItem*)
+ * @return (bool)
+ */
+static bool bpe_heap_less(const BPEHeapItem* x, const BPEHeapItem* y) {
+    return x->rank < y->rank || (x->rank == y->rank && x->left < y->left);
+}
+
+/**
+ * Push an item onto the binary min-heap.
+ * @param heap (BPEHeapItem*)
+ * @param n (int*)
+ * @param item (BPEHeapItem)
+ * @return (void)
+ */
+static void bpe_heap_push(BPEHeapItem* heap, int* n, BPEHeapItem item) {
+    int i   = (*n)++;
+    heap[i] = item;
+    while (i > 0 && bpe_heap_less(&heap[i], &heap[(i - 1) / 2])) {
+        BPEHeapItem t     = heap[i];
+        heap[i]           = heap[(i - 1) / 2];
+        heap[(i - 1) / 2] = t;
+        i                 = (i - 1) / 2;
+    }
+}
+
+/**
+ * Pop the minimum item from the binary min-heap.
+ * @param heap (BPEHeapItem*)
+ * @param n (int*)
+ * @return (BPEHeapItem)
+ */
+static BPEHeapItem bpe_heap_pop(BPEHeapItem* heap, int* n) {
+    BPEHeapItem top = heap[0];
+    heap[0]         = heap[--(*n)];
+    for (int i = 0;;) {
+        int l = 2 * i + 1, r = l + 1, m = i;
+        if (l < *n && bpe_heap_less(&heap[l], &heap[m]))
+            m = l;
+        if (r < *n && bpe_heap_less(&heap[r], &heap[m]))
+            m = r;
+        if (m == i)
+            break;
+        BPEHeapItem t = heap[i];
+        heap[i]       = heap[m];
+        heap[m]       = t;
+        i             = m;
+    }
+    return top;
+}
+
 #define SPM_SPACE "\xe2\x96\x81"
 
 /**
@@ -1779,22 +1827,52 @@ static int* spm_encode(CMLTokenizer* tok, const char* text, int* num_tokens) {
     }
     beg[n] = nl;
 
-    for (;;) {
-        int best    = -1;
-        double high = 0.0, prio;
-        for (int i = 0; i + 1 < n; i++) {
-            if (spm_pair(tok, norm + beg[i], beg[i + 1] - beg[i], beg[i + 2] - beg[i + 1], buf,
-                         &prio) &&
-                (best < 0 || prio > high)) {
-                best = i;
-                high = prio;
-            }
-        }
-        if (best < 0)
-            break;
-        memmove(&beg[best + 1], &beg[best + 2], (size_t)(n - best - 1) * sizeof(size_t));
-        n--;
+    int* link       = cml_malloc((size_t)(3 * n + 1) * sizeof(int));
+    BPEHeapItem* hp = cml_malloc((size_t)(2 * n + 1) * sizeof(BPEHeapItem));
+    if (!link || !hp) {
+        cml_free(link);
+        cml_free(hp);
+        cml_free(norm);
+        cml_free(buf);
+        cml_free(beg);
+        cml_free(ids);
+        return NULL;
     }
+    int *len = link, *next = link + n, *prev = next + n, heap_n = 0;
+    double prio;
+    for (int i = 0; i < n; i++) {
+        len[i]  = (int)(beg[i + 1] - beg[i]);
+        next[i] = i + 1 < n ? i + 1 : -1;
+        prev[i] = i - 1;
+    }
+    for (int i = 0; i + 1 < n; i++)
+        if (spm_pair(tok, norm + beg[i], (size_t)len[i], (size_t)len[i + 1], buf, &prio))
+            bpe_heap_push(hp, &heap_n, (BPEHeapItem){-prio, i, i + 1, len[i], len[i + 1]});
+    while (heap_n > 0) {
+        BPEHeapItem it = bpe_heap_pop(hp, &heap_n);
+        int l = it.left, r = it.right;
+        if (len[l] != it.left_len || next[l] != r || len[r] != it.right_len)
+            continue;
+        len[l] += len[r];
+        len[r]  = 0;
+        next[l] = next[r];
+        if (next[l] >= 0)
+            prev[next[l]] = l;
+        int pair[2] = {prev[l], l};
+        for (int k = 0; k < 2; k++) {
+            int a = pair[k], b = a >= 0 ? next[a] : -1;
+            if (b >= 0 && spm_pair(tok, norm + beg[a], (size_t)len[a], (size_t)len[b], buf, &prio))
+                bpe_heap_push(hp, &heap_n, (BPEHeapItem){-prio, a, b, len[a], len[b]});
+        }
+    }
+    int kept = 0;
+    for (int i = 0; n > 0 && i >= 0; i = next[i])
+        beg[kept++] = beg[i];
+    if (n > 0)
+        beg[kept] = nl;
+    n = kept;
+    cml_free(link);
+    cml_free(hp);
 
     int count = 0;
     if (tok->add_bos && tok->bos_token_id >= 0)
@@ -1870,67 +1948,6 @@ int cml_tokenizer_set_sentencepiece(CMLTokenizer* tok, const float* scores, bool
     tok->add_bos          = add_bos;
     tok->add_space_prefix = add_space_prefix;
     return 0;
-}
-
-typedef struct {
-    int rank;
-    int left;
-    int right;
-    int left_len;
-    int right_len;
-} BPEHeapItem;
-
-/**
- * True when heap item x should pop before y (lower rank, then leftmost position).
- * @param x (const BPEHeapItem*)
- * @param y (const BPEHeapItem*)
- * @return (bool)
- */
-static bool bpe_heap_less(const BPEHeapItem* x, const BPEHeapItem* y) {
-    return x->rank < y->rank || (x->rank == y->rank && x->left < y->left);
-}
-
-/**
- * Push an item onto the binary min-heap.
- * @param heap (BPEHeapItem*)
- * @param n (int*)
- * @param item (BPEHeapItem)
- * @return (void)
- */
-static void bpe_heap_push(BPEHeapItem* heap, int* n, BPEHeapItem item) {
-    int i   = (*n)++;
-    heap[i] = item;
-    while (i > 0 && bpe_heap_less(&heap[i], &heap[(i - 1) / 2])) {
-        BPEHeapItem t     = heap[i];
-        heap[i]           = heap[(i - 1) / 2];
-        heap[(i - 1) / 2] = t;
-        i                 = (i - 1) / 2;
-    }
-}
-
-/**
- * Pop the minimum item from the binary min-heap.
- * @param heap (BPEHeapItem*)
- * @param n (int*)
- * @return (BPEHeapItem)
- */
-static BPEHeapItem bpe_heap_pop(BPEHeapItem* heap, int* n) {
-    BPEHeapItem top = heap[0];
-    heap[0]         = heap[--(*n)];
-    for (int i = 0;;) {
-        int l = 2 * i + 1, r = l + 1, m = i;
-        if (l < *n && bpe_heap_less(&heap[l], &heap[m]))
-            m = l;
-        if (r < *n && bpe_heap_less(&heap[r], &heap[m]))
-            m = r;
-        if (m == i)
-            break;
-        BPEHeapItem t = heap[i];
-        heap[i]       = heap[m];
-        heap[m]       = t;
-        i             = m;
-    }
-    return top;
 }
 
 /**
