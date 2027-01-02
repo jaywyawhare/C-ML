@@ -12,6 +12,7 @@
 #include "autograd/autograd.h"
 #include "backend/blas.h"
 #include "backend/threadpool.h"
+#include "backend/fp_mode.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1075,7 +1076,9 @@ void optimizer_step(Optimizer* optimizer) {
 
     optim_fuse_realize_grads(optimizer);
     optimizer_apply_grad_clip(optimizer);
+    uint64_t fp_mode = cml_fp_flush_subnormals();
     optimizer->step(optimizer);
+    cml_fp_mode_set(fp_mode);
     optimizer_apply_lr_schedule(optimizer);
     training_metrics_auto_capture_optimizer(optimizer);
 }

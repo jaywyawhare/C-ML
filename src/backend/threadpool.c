@@ -3,6 +3,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "backend/threadpool.h"
+#include "backend/fp_mode.h"
 #include "core/logging.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -38,6 +39,7 @@ struct ThreadPool {
     _Atomic uint64_t claim;
     _Atomic uint64_t done;
     uint64_t generation;
+    uint64_t fp_mode;
     bool shutdown;
 };
 
@@ -62,6 +64,7 @@ typedef struct {
     size_t chunk;
     size_t num_chunks;
     uint32_t gen;
+    uint64_t fp_mode;
 } Batch;
 
 /**
@@ -77,6 +80,7 @@ static Batch batch_snapshot(const ThreadPool* pool) {
     b.chunk      = pool->chunk;
     b.num_chunks = pool->num_chunks;
     b.gen        = (uint32_t)pool->generation;
+    b.fp_mode    = pool->fp_mode;
     return b;
 }
 
@@ -92,8 +96,13 @@ static void run_chunk(ThreadPool* pool, const Batch* b, size_t c) {
     size_t end   = start + b->chunk;
     if (end > b->total)
         end = b->total;
+    uint64_t old = cml_fp_mode_get();
+    if (old != b->fp_mode)
+        cml_fp_mode_set(b->fp_mode);
     if (start < end)
         b->func(b->data, start, end);
+    if (old != b->fp_mode)
+        cml_fp_mode_set(old);
 
     for (;;) {
         uint64_t cur = atomic_load(&pool->done);
@@ -275,6 +284,7 @@ void threadpool_parallel_for(ThreadPool* pool, TaskFunc func, void* data, size_t
     pool->total      = n;
     pool->chunk      = pool_chunk_size(n, pool->num_threads);
     pool->num_chunks = (n + pool->chunk - 1) / pool->chunk;
+    pool->fp_mode    = cml_fp_mode_get();
     pool->generation++;
     atomic_store(&pool->done, CLAIM_MAKE((uint32_t)pool->generation, 0));
     atomic_store(&pool->claim, CLAIM_MAKE(pool->generation, 0));

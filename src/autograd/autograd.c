@@ -9,6 +9,7 @@
 #include "ops/ir/internal.h"
 #include "ops/ir/rewrite_trace.h"
 #include "backend/profiling.h"
+#include "backend/fp_mode.h"
 #include "ops/uops.h"
 #include "core/serialization.h"
 #include <stdlib.h>
@@ -354,7 +355,9 @@ int tensor_backward_ex(Tensor* tensor, Tensor* gradient, bool retain_graph, bool
     bool fuse_grad = !create_graph && !retain_graph;
     if (fuse_grad)
         cml_ir_fuse_set_allow_grad(1);
-    int exec_rc = cml_ir_execute(tensor->ir_context);
+    uint64_t fp_mode = cml_fp_flush_subnormals();
+    int exec_rc      = cml_ir_execute(tensor->ir_context);
+    cml_fp_mode_set(fp_mode);
     if (fuse_grad)
         cml_ir_fuse_set_allow_grad(0);
     if (exec_rc != 0) {
