@@ -1619,24 +1619,15 @@ static void vjp_sort(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
 static void vjp_topk(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     TopkParams* tp = (TopkParams*)nd->params;
-    int dim        = tp ? tp->dim : 0;
-    if (dim < 0)
-        dim += a->ndim;
-    int k = tp ? tp->k : 0;
-    if (tp && dim >= 0 && dim < a->ndim && k > 0 && k <= a->shape[dim] && a->ndim <= 16) {
-        Tensor* order = uop_argsort(a, dim, tp->largest);
-        if (order) {
-            int st[16], en[16];
-            for (int d = 0; d < a->ndim; d++) {
-                st[d] = 0;
-                en[d] = a->shape[d];
-            }
-            en[dim]     = k;
-            Tensor* idx = uop_shrink(order, st, en, a->ndim);
-            if (idx)
-                gm_accum(m, a, uop_scatter_add(idx, g, dim, a->shape[dim]));
-        }
+    if (!tp)
+        return;
+    if (tp->indices) {
+        vjp_zero(m, nd, g, a, NULL);
+        return;
     }
+    Tensor* idx = NULL;
+    if (uop_topk(a, tp->k, tp->dim, tp->largest, &idx) && idx)
+        gm_accum(m, a, uop_scatter_add(idx, g, tp->dim, a->shape[tp->dim]));
 }
 
 /** d(scatter_add): out[index[i]] += src[i]; index carries no gradient. */

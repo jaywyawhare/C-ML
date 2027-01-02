@@ -2069,7 +2069,7 @@ static int exec_order(struct IRNode* node, Tensor* out) {
         TopkParams* p = (TopkParams*)node->params;
         dim           = axis_of(p ? p->dim : (a->ndim - 1), a->ndim);
         desc          = p ? p->largest : true;
-        want_idx      = false;
+        want_idx      = p && p->indices;
         k             = p ? (size_t)p->k : 1;
     } else {
         return -1;

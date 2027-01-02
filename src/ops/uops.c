@@ -2214,6 +2214,36 @@ Tensor* uop_argsort(Tensor* a, int dim, bool descending) {
 }
 
 /**
+ * Build one output of a top-k selection: the values, or their indices.
+ * @param a (Tensor*)
+ * @param params (TopkParams) - dim may be negative
+ * @return (Tensor*) - NULL when k or dim does not fit the input
+ */
+static Tensor* build_topk(Tensor* a, TopkParams params) {
+    if (!a)
+        return NULL;
+    int dim = resolve_axis(params.dim, a->ndim);
+    if (dim < 0 || params.k <= 0 || params.k > a->shape[dim]) {
+        LOG_ERROR("uop_topk: invalid k=%d / dim=%d for a %d-D tensor", params.k, params.dim,
+                  a->ndim);
+        return NULL;
+    }
+    params.dim = dim;
+    if (params.indices && !(a = widen_for_index(a)))
+        return NULL;
+    CMLGraph_t ir = add_node(UOP_TOPK, &a, 1, &params, sizeof(params));
+    if (!ir)
+        return NULL;
+    int* out_shape = tensor_shape_copy(a->shape, a->ndim);
+    if (!out_shape)
+        return NULL;
+    out_shape[params.dim] = params.k;
+    if (params.indices)
+        cml_ir_get_tail(ir)->requires_grad = false;
+    return finish_node(ir, out_shape, a->ndim);
+}
+
+/**
  * Return the k largest or smallest values along `dim`.
  * @param a (Tensor*)
  * @param k (int)
@@ -2223,39 +2253,9 @@ Tensor* uop_argsort(Tensor* a, int dim, bool descending) {
  * @return (Tensor*)
  */
 Tensor* uop_topk(Tensor* a, int k, int dim, bool largest, Tensor** indices_out) {
-    if (!a || k <= 0)
-        return NULL;
-    int resolved_dim = resolve_axis(dim, a->ndim);
-    if (resolved_dim < 0 || k > a->shape[resolved_dim] || a->ndim > 16) {
-        LOG_ERROR("uop_topk: invalid k=%d / dim=%d for a %d-D tensor", k, dim, a->ndim);
-        return NULL;
-    }
-    TopkParams params = {k, resolved_dim, largest};
-    CMLGraph_t ir     = add_node(UOP_TOPK, &a, 1, &params, sizeof(params));
-    if (!ir)
-        return NULL;
-    int* out_shape = tensor_shape_copy(a->shape, a->ndim);
-    if (!out_shape)
-        return NULL;
-    out_shape[resolved_dim] = k;
-    Tensor* values          = finish_node(ir, out_shape, a->ndim);
-
-    if (indices_out) {
-        Tensor* order = uop_argsort(a, resolved_dim, largest);
-        if (order) {
-            int st[16], en[16];
-            int nd = a->ndim;
-            for (int d = 0; d < nd; d++) {
-                st[d] = 0;
-                en[d] = a->shape[d];
-            }
-            en[resolved_dim] = k;
-            *indices_out     = uop_shrink(order, st, en, nd);
-        } else {
-            *indices_out = NULL;
-        }
-    }
-
+    Tensor* values = build_topk(a, (TopkParams){k, dim, largest, false});
+    if (values && indices_out)
+        *indices_out = build_topk(a, (TopkParams){k, dim, largest, true});
     return values;
 }
 
@@ -3920,10 +3920,8 @@ Tensor* uop_create_and_execute(UOpType type, Tensor** inputs, int num_inputs, vo
         }
         break;
     case UOP_TOPK:
-        if (num_inputs >= 1 && params) {
-            TopkParams* tp = (TopkParams*)params;
-            return uop_topk(inputs[0], tp->k, tp->dim, tp->largest, NULL);
-        }
+        if (num_inputs >= 1 && params)
+            return build_topk(inputs[0], *(TopkParams*)params);
         break;
     case UOP_CUMPROD:
         if (num_inputs >= 1 && params) {

@@ -3,6 +3,7 @@
 #include <math.h>
 #include "tensor/tensor.h"
 #include "ops/uops.h"
+#include "autograd/autograd.h"
 #include "test_harness.h"
 
 #define APPROX(a, b) (fabsf((a) - (b)) < 1e-4f)
@@ -77,6 +78,52 @@ static int test_topk_large_k(void) {
         tensor_free(t);
     }
     return 1;
+}
+
+static int test_topk_v_shaped(void) {
+    enum { N = 1 << 18, K = N / 2 };
+    static float data[N];
+    int shape[] = {N};
+    for (int i = 0; i < N; i++)
+        data[i] = (float)abs(i - N / 2);
+    for (int largest = 0; largest < 2; largest++) {
+        Tensor* t   = tensor_from_data(data, shape, 1, &cpu_f32);
+        Tensor* out = uop_topk(t, K, 0, largest, NULL);
+        tensor_ensure_executed(out);
+        for (int i = 0; i < K; i++)
+            if (((float*)out->data)[i] != (float)(largest ? N / 2 - (i + 1) / 2 : (i + 1) / 2))
+                return 0;
+        tensor_free(out);
+        tensor_free(t);
+    }
+    return 1;
+}
+
+static int test_topk_indices_have_no_gradient(void) {
+    float data[]     = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f};
+    int shape[]      = {5};
+    Tensor* t        = tensor_from_data(data, shape, 1, &cpu_f32);
+    t->requires_grad = true;
+    Tensor* idx      = NULL;
+    Tensor* out      = uop_topk(t, 2, 0, true, &idx);
+    Tensor* loss     = uop_sum(uop_mul(out, idx), NULL);
+    tensor_backward(loss, NULL, false, false);
+    tensor_ensure_executed(t->grad);
+    return arrays_close(t->grad->data, (float[]){0.0f, 0.0f, 0.0f, 3.0f, 4.0f}, 5, 1e-4f);
+}
+
+static int test_topk_create_and_execute_checks_params(void) {
+    float data[]     = {1.0f, 3.0f, 2.0f};
+    int shape[]      = {3};
+    Tensor* t        = tensor_from_data(data, shape, 1, &cpu_f32);
+    TopkParams fits  = {2, -1, true, false};
+    TopkParams large = {4, 0, true, false};
+    TopkParams axis  = {1, 1, true, false};
+    Tensor* out      = uop_create_and_execute(UOP_TOPK, &t, 1, &fits);
+    tensor_ensure_executed(out);
+    return arrays_close(out->data, (float[]){3.0f, 2.0f}, 2, 1e-4f) &&
+           !uop_create_and_execute(UOP_TOPK, &t, 1, &large) &&
+           !uop_create_and_execute(UOP_TOPK, &t, 1, &axis);
 }
 
 static int test_any_all(void) {
@@ -193,6 +240,9 @@ int main(void) {
     TEST(sort_descending);
     TEST(topk);
     TEST(topk_large_k);
+    TEST(topk_v_shaped);
+    TEST(topk_indices_have_no_gradient);
+    TEST(topk_create_and_execute_checks_params);
     TEST(any_all);
     TEST(hard_sigmoid);
     TEST(hard_tanh);

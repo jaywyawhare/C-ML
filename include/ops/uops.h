@@ -491,6 +491,7 @@ typedef struct {
     int k;
     int dim;
     bool largest;
+    bool indices;
 } TopkParams;
 
 typedef struct {

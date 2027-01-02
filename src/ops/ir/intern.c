@@ -198,6 +198,7 @@ static uint64_t node_code_hash(uint64_t h, const struct IRNode* node) {
         CODE_FOLD(p->k);
         CODE_FOLD(p->dim);
         CODE_FOLD(p->largest);
+        CODE_FOLD(p->indices);
         break;
     }
     case UOP_MASKED_FILL:
