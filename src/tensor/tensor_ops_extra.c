@@ -500,29 +500,46 @@ Tensor* tensor_einsum(const char* equation, Tensor** tensors, int num_tensors) {
         size[c]--;
     for (int i = 0; i < num_tensors; i++)
         einsum_diagonals(&in[i]);
-    for (int i = 0; i < num_tensors; i++) {
-        char keep[128];
+    for (int left = num_tensors; left > 0; left--) {
+        int a = 0, b = left > 1 ? 1 : 0;
+        double least = INFINITY;
+        for (int i = 0; left > 2 && i < left; i++)
+            for (int j = i + 1; j < left; j++) {
+                double cost = 1.0;
+                for (int c = 0; c < 128; c++)
+                    if (einsum_has(in[i].l, in[i].n, (char)c) ||
+                        einsum_has(in[j].l, in[j].n, (char)c))
+                        cost *= size[c];
+                if (cost < least) {
+                    least = cost;
+                    a     = i;
+                    b     = j;
+                }
+            }
+        char keep[128], lone[256];
         int nkeep = 0;
         for (int c = 0; c < 128; c++) {
             bool need = einsum_has(out.l, out.n, (char)c);
-            for (int j = i + 1; j < num_tensors && !need; j++)
-                need = einsum_has(in[j].l, in[j].n, (char)c);
+            for (int j = 0; j < left && !need; j++)
+                need = j != a && j != b && einsum_has(in[j].l, in[j].n, (char)c);
             if (need)
                 keep[nkeep++] = (char)c;
         }
-        if (i == 0) {
+        if (left == 1) {
             einsum_sum_out(&in[0], keep, nkeep);
-        } else {
-            char lone[256];
-            memcpy(lone, keep, (size_t)nkeep);
-            memcpy(lone + nkeep, in[0].l, (size_t)in[0].n);
-            einsum_sum_out(&in[i], lone, nkeep + in[0].n);
-            if (!in[i].t || einsum_contract(&in[0], &in[i], keep, nkeep, size) != 0)
-                return NULL;
+            break;
         }
-        if (!in[0].t)
+        memcpy(lone, keep, (size_t)nkeep);
+        memcpy(lone + nkeep, in[b].l, (size_t)in[b].n);
+        einsum_sum_out(&in[a], lone, nkeep + in[b].n);
+        memcpy(lone + nkeep, in[a].l, (size_t)in[a].n);
+        einsum_sum_out(&in[b], lone, nkeep + in[a].n);
+        if (!in[a].t || !in[b].t || einsum_contract(&in[a], &in[b], keep, nkeep, size) != 0)
             return NULL;
+        memmove(&in[b], &in[b + 1], (size_t)(left - b - 1) * sizeof(EinsumTerm));
     }
+    if (!in[0].t)
+        return NULL;
     return einsum_layout(&in[0], out.l, shape, ndim);
 }
 
