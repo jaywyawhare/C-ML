@@ -151,6 +151,51 @@ static int test_forward_single_token(void) {
     return ok;
 }
 
+/** Shift uniform [0, 1] weights to be centred on zero. */
+static void center(Tensor* t) {
+    for (size_t j = 0; j < t->numel; j++)
+        ((float*)tensor_data_ptr(t))[j] -= 0.5f;
+}
+
+/** rope_theta changes the logits, so the rotation reaches attention with or without grad. */
+static int test_forward_applies_rope(void) {
+    CMLLLaMAConfig cfg = tiny_test_config();
+    CMLLLaMAModel* m   = cml_llama_create(&cfg);
+    if (!m || init_model_random(m) != 0)
+        return 0;
+    int ids[] = {3, 7, 11, 2};
+    int ok    = 1;
+    for (int i = 0; i < m->config.num_layers; i++) {
+        CMLLLaMALayer* l = m->layers[i];
+        center(l->q_proj);
+        center(l->k_proj);
+        center(l->v_proj);
+    }
+    center(m->embed_tokens);
+    for (int grad = 0; grad < 2 && ok; grad++) {
+        for (int i = 0; i < m->config.num_layers; i++) {
+            m->layers[i]->q_proj->requires_grad = grad;
+            m->layers[i]->k_proj->requires_grad = grad;
+        }
+        float first[4 * 64] = {0}, moved = 0.0f;
+        for (int k = 0; k < 2 && ok; k++) {
+            m->config.rope_theta = k ? 10.0f : 10000.0f;
+            cml_llama_reset(m);
+            Tensor* out = cml_llama_forward(m, ids, 4);
+            ok          = out && tensor_ensure_executed(out) == 0;
+            for (size_t j = 0; ok && j < out->numel; j++)
+                if (!k)
+                    first[j] = tensor_at(out, j);
+                else
+                    moved = fmaxf(moved, fabsf(tensor_at(out, j) - first[j]));
+            tensor_free(out);
+        }
+        ok = ok && moved > 1e-4f;
+    }
+    cml_llama_free(m);
+    return ok;
+}
+
 /**
  * Decoding must free every intermediate: the graph keeps no more results after many tokens.
  * @return (int)
@@ -767,6 +812,7 @@ int main(void) {
     TEST(forward_basic);
     TEST(forward_single_token);
     TEST(forward_frees_intermediates);
+    TEST(forward_applies_rope);
     TEST(forward_no_weights);
     TEST(forward_invalid_args);
 

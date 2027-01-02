@@ -581,19 +581,26 @@ static Tensor* embed_tokens_lookup(Tensor* embed, const int* token_ids, int seq_
 }
 
 /**
- * Reshape @p t to one batch of heads and apply rotary embeddings to it in place.
- * @param t (Tensor*) - [seq, heads*dim]
+ * Replace the [rows, heads * dim] tensor @p t with its rotary-embedded copy.
+ * @param t (Tensor**)
  * @param heads (int)
  * @param start_pos (int)
  * @param rope (const CMLRoPEConfig*)
  * @return (bool)
  */
-static bool rope_rows(Tensor* t, int heads, int start_pos, const CMLRoPEConfig* rope) {
-    int shape[]  = {1, t->shape[0], heads, rope->dim};
-    Tensor* view = tensor_reshape(t, shape, 4);
-    bool ok      = view && cml_rope_forward(view, start_pos, rope);
+static bool rope_rows(Tensor** t, int heads, int start_pos, const CMLRoPEConfig* rope) {
+    int rows = (*t)->shape[0], cols = (*t)->shape[1];
+    Tensor* view    = tensor_reshape(*t, (int[]){1, rows, heads, rope->dim}, 4);
+    Tensor* rotated = view ? cml_rope_forward(view, start_pos, rope) : NULL;
+    Tensor* flat    = rotated ? tensor_reshape(rotated, (int[]){rows, cols}, 2) : NULL;
+    if (rotated != view)
+        tensor_free(rotated);
     tensor_free(view);
-    return ok;
+    if (!flat)
+        return false;
+    tensor_free(*t);
+    *t = flat;
+    return tensor_ensure_executed(flat) == 0;
 }
 
 /**
@@ -623,8 +630,8 @@ static Tensor* llama_attention(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tenso
         qkv[i] = uop_matmul(normed, weight[i]);
         ok     = qkv[i] && tensor_ensure_executed(qkv[i]) == 0;
     }
-    ok = ok && rope_rows(qkv[0], cfg->num_heads, start_pos, &rope) &&
-         rope_rows(qkv[1], cfg->num_kv_heads, start_pos, &rope);
+    ok = ok && rope_rows(&qkv[0], cfg->num_heads, start_pos, &rope) &&
+         rope_rows(&qkv[1], cfg->num_kv_heads, start_pos, &rope);
     for (int i = 0; i < 3 && ok; i++) {
         int shape[] = {1, qkv[i]->shape[0], qkv[i]->shape[1]};
         batched[i]  = tensor_reshape(qkv[i], shape, 3);
