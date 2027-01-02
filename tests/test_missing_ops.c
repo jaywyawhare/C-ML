@@ -51,6 +51,34 @@ static int test_topk(void) {
     return 1;
 }
 
+static int test_topk_large_k(void) {
+    enum { LANES = 3, N = 1000, K = 70 };
+    static float data[LANES * N], ref[LANES * N];
+    int shape[] = {N, LANES};
+    for (int i = 0; i < LANES * N; i++)
+        data[i] = ref[i] = (float)((i * 7919) % 101) - 50.0f;
+    for (int largest = 0; largest < 2; largest++) {
+        Tensor* t    = tensor_from_data(data, shape, 2, &cpu_f32);
+        Tensor* idx  = NULL;
+        Tensor* out  = uop_topk(t, K, 0, largest, &idx);
+        Tensor* full = uop_argsort(t, 0, largest);
+        tensor_ensure_executed(out);
+        tensor_ensure_executed(idx);
+        tensor_ensure_executed(full);
+        for (int i = 0; i < K * LANES; i++) {
+            float at = ((float*)full->data)[i];
+            if (((float*)idx->data)[i] != at ||
+                ((float*)out->data)[i] != ref[(int)at * LANES + i % LANES])
+                return 0;
+        }
+        tensor_free(full);
+        tensor_free(idx);
+        tensor_free(out);
+        tensor_free(t);
+    }
+    return 1;
+}
+
 static int test_any_all(void) {
     {
         float data[] = {0.0f, 0.0f, 1.0f, 0.0f};
@@ -164,6 +192,7 @@ int main(void) {
     TEST(sort_ascending);
     TEST(sort_descending);
     TEST(topk);
+    TEST(topk_large_k);
     TEST(any_all);
     TEST(hard_sigmoid);
     TEST(hard_tanh);

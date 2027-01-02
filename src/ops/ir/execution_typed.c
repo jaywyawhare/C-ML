@@ -1843,7 +1843,7 @@ static int exec_cumulative(struct IRNode* node, Tensor* out) {
 
 #define SORT_RADIX_MIN 64
 #define SORT_WORK 16
-#define SELECT_MAX_K 32
+#define SELECT_MIN_CAP 64
 
 /**
  * Map an element to bits whose unsigned order is its sort order, with every NaN equal and on top.
@@ -1902,6 +1902,101 @@ void cml_sort_keys(CMLSortKey* keys, CMLSortKey* scratch, size_t n) {
         memcpy(keys, from, n * sizeof(*keys));
 }
 
+/**
+ * The k-th smallest of @p n words, found by three-way quickselect that reorders them.
+ * @param v (uint64_t*)
+ * @param n (size_t)
+ * @param k (size_t) - 1-based rank
+ * @return (uint64_t)
+ */
+static uint64_t kth_bits(uint64_t* v, size_t n, size_t k) {
+    size_t lo = 0, hi = n;
+    uint64_t seed = n;
+    for (;;) {
+        seed           = seed * 6364136223846793005ULL + 1;
+        uint64_t pivot = v[lo + (seed >> 32) % (hi - lo)];
+        size_t less = lo, at = lo, more = hi;
+        while (at < more) {
+            uint64_t u = v[at];
+            if (u < pivot) {
+                v[at++]   = v[less];
+                v[less++] = u;
+            } else if (u > pivot) {
+                v[at]   = v[--more];
+                v[more] = u;
+            } else {
+                at++;
+            }
+        }
+        if (k - 1 < less)
+            hi = less;
+        else if (k - 1 >= more)
+            lo = more;
+        else
+            return pivot;
+    }
+}
+
+/**
+ * Keep the k smallest of @p n keys in their present order, ties going to the earlier ones.
+ * @param keys (CMLSortKey*)
+ * @param scratch (uint64_t*) - room for n words
+ * @param n (size_t)
+ * @param k (size_t)
+ * @return (uint64_t) - bits of the largest key kept
+ */
+static uint64_t keep_smallest(CMLSortKey* keys, uint64_t* scratch, size_t n, size_t k) {
+    for (size_t i = 0; i < n; i++)
+        scratch[i] = keys[i].bits;
+    uint64_t last = kth_bits(scratch, n, k);
+    size_t ties   = k;
+    for (size_t i = 0; i < n; i++)
+        ties -= keys[i].bits < last;
+    for (size_t i = 0, held = 0; held < k; i++)
+        if (keys[i].bits < last || (keys[i].bits == last && ties && ties--))
+            keys[held++] = keys[i];
+    return last;
+}
+
+/**
+ * Collect the first k elements of one lane's sort order into keys[0..k).
+ * @param keys (CMLSortKey*) - room for cap keys
+ * @param scratch (CMLSortKey*) - room for cap keys
+ * @param d (const void*)
+ * @param base (size_t)
+ * @param step (size_t)
+ * @param cnt (size_t)
+ * @param k (size_t)
+ * @param cap (size_t) - above k unless it equals cnt
+ * @param dt (DType)
+ * @param flip (uint64_t)
+ * @return (void)
+ */
+static inline __attribute__((always_inline)) void first_keys(CMLSortKey* keys, CMLSortKey* scratch,
+                                                             const void* d, size_t base,
+                                                             size_t step, size_t cnt, size_t k,
+                                                             size_t cap, DType dt, uint64_t flip) {
+    uint64_t limit = 0;
+    bool bounded   = false;
+    size_t held    = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        uint64_t bits = sort_bits(d, base + i * step, dt) ^ flip;
+        if (bounded && bits >= limit)
+            continue;
+        if (held == cap) {
+            limit   = keep_smallest(keys, (uint64_t*)scratch, held, k);
+            bounded = true;
+            held    = k;
+            if (bits >= limit)
+                continue;
+        }
+        keys[held++] = (CMLSortKey){bits, i};
+    }
+    if (held > k)
+        keep_smallest(keys, (uint64_t*)scratch, held, k);
+    cml_sort_keys(keys, scratch, k);
+}
+
 typedef struct {
     const Tensor* in;
     Tensor* out;
@@ -1922,7 +2017,9 @@ static void order_task(void* data, size_t start, size_t end) {
     const Tensor* a  = j->in;
     size_t esz       = cml_dtype_size(a->dtype);
     uint64_t flip    = j->desc ? UINT64_MAX : 0;
-    CMLSortKey* keys = start < end ? cml_malloc(2 * j->cnt * sizeof(CMLSortKey)) : NULL;
+    size_t cap       = 2 * j->k > SELECT_MIN_CAP ? 2 * j->k : SELECT_MIN_CAP;
+    cap              = j->k < j->cnt && cap < j->cnt ? cap : j->cnt;
+    CMLSortKey* keys = start < end ? cml_malloc(2 * cap * sizeof(CMLSortKey)) : NULL;
     if (!keys) {
         if (start < end)
             atomic_store(&j->failed, true);
@@ -1930,20 +2027,12 @@ static void order_task(void* data, size_t start, size_t end) {
     }
     for (size_t lane = start; lane < end; lane++) {
         size_t m = lane % j->inner, slab = lane - m, base = slab * j->cnt + m;
-        bool select = j->k <= SELECT_MAX_K && j->k < j->cnt;
-        for (size_t i = 0, held = 0; i < j->cnt; i++) {
-            CMLSortKey key = {sort_bits(a->data, base + i * j->inner, a->dtype) ^ flip, i};
-            if (!select)
-                keys[i] = key;
-            else if (held < j->k || (j->k && key.bits < keys[j->k - 1].bits)) {
-                size_t at = held < j->k ? held++ : j->k - 1;
-                for (; at > 0 && keys[at - 1].bits > key.bits; at--)
-                    keys[at] = keys[at - 1];
-                keys[at] = key;
-            }
-        }
-        if (!select)
-            cml_sort_keys(keys, keys + j->cnt, j->cnt);
+        if (a->dtype == DTYPE_FLOAT32)
+            first_keys(keys, keys + cap, a->data, base, j->inner, j->cnt, j->k, cap, DTYPE_FLOAT32,
+                       flip);
+        else
+            first_keys(keys, keys + cap, a->data, base, j->inner, j->cnt, j->k, cap, a->dtype,
+                       flip);
         for (size_t i = 0; i < j->k; i++) {
             size_t oi = slab * j->k + i * j->inner + m;
             if (j->want_idx)
