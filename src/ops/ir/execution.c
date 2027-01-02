@@ -1348,7 +1348,8 @@ static int cpu_matmul_generic(const void* A, const void* B, void* C, int batch, 
 }
 
 /**
- * Run direct conv2d for non-float32 dtypes, with groups, stride, padding, dilation and bias.
+ * Run direct conv2d for non-float32, non-half dtypes, with groups, stride, padding, dilation and
+ * bias.
  * @param node (struct IRNode*)
  * @param dt (DType)
  * @return (int)
@@ -1424,12 +1425,6 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
     switch (dt) {
     case DTYPE_FLOAT64:
         CML_CONV_T(double, double);
-        return 0;
-    case DTYPE_FLOAT16:
-        CML_CONV(uint16_t, float, fp16_to_float, float_to_fp16);
-        return 0;
-    case DTYPE_BFLOAT16:
-        CML_CONV(uint16_t, float, bf16_to_float, float_to_bf16);
         return 0;
     case DTYPE_INT64:
         CML_CONV_T(int64_t, int64_t);
@@ -5431,6 +5426,42 @@ static int cpu_conv_f32(struct IRNode* node, float* out_data) {
 }
 
 /**
+ * Float convolution of a non-f32 node: f16 and bf16 are widened to f32, run there and narrowed.
+ * @param node (struct IRNode*)
+ * @return (int) - 0, or -1 on an unsupported dtype, mismatched operands or out of memory
+ */
+static int cpu_conv_float(struct IRNode* node) {
+    Tensor* out = node->output;
+    DType dt    = out->dtype;
+    int n       = node->num_inputs >= 3 && node->inputs[2] ? 3 : 2;
+    if (!is_half_dtype(dt))
+        return -1;
+    Tensor wide[3];
+    Tensor* in[3] = {NULL};
+    void* tmp[4]  = {NULL};
+    float* obuf   = result_as(out, DTYPE_FLOAT32, &tmp[3]);
+    bool ok       = obuf != NULL;
+    for (int i = 0; ok && i < n; i++) {
+        ok = node->inputs[i]->dtype == dt;
+        if (!ok)
+            break;
+        wide[i]       = *node->inputs[i];
+        wide[i].data  = operand_as(node->inputs[i], DTYPE_FLOAT32, &tmp[i]);
+        wide[i].dtype = DTYPE_FLOAT32;
+        in[i]         = &wide[i];
+        ok            = wide[i].data != NULL;
+    }
+    struct IRNode shallow = *node;
+    shallow.inputs        = in;
+    shallow.num_inputs    = n;
+    ok                    = ok && cpu_conv_f32(&shallow, obuf) == 0 &&
+         cml_cast_buffer(obuf, DTYPE_FLOAT32, out->data, dt, out->numel) == 0;
+    for (int i = 0; i < 4; i++)
+        cml_free(tmp[i]);
+    return ok ? 0 : -1;
+}
+
+/**
  * Interpreter fallback dispatch: runs one op by type when no table handler applies.
  * @param node struct IRNode* op node to execute
  * @param out Tensor* output tensor
@@ -6099,7 +6130,9 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             return -1;
 
         if (out->dtype != DTYPE_FLOAT32) {
-            if (cpu_conv2d_generic(node, out->dtype) == 0)
+            int rc = cml_dtype_is_int(out->dtype) ? cpu_conv2d_generic(node, out->dtype)
+                                                  : cpu_conv_float(node);
+            if (rc == 0)
                 return mark_executed(node);
             return -1;
         }
