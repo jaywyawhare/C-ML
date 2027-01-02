@@ -286,9 +286,16 @@ void tensor_track_writes(Tensor* t);
 bool tensor_snapshot(Tensor* out, Tensor* src, size_t first);
 
 /**
- * Give t's snapshots, or t itself when it is one, their own copies ahead of a write to t.
+ * Run pending graph ops that still read t or an alias of t, so a write cannot change their inputs.
  * @param t (Tensor*)
- * @return (int) - 0, or -1 when out of memory
+ * @return (int) - 0, or -1 when execution fails
+ */
+int tensor_flush_pending_readers(Tensor* t);
+
+/**
+ * Run pending readers of t, then give t's snapshots their own copies ahead of a write to t.
+ * @param t (Tensor*)
+ * @return (int) - 0, or -1 on failure
  */
 int tensor_before_write(Tensor* t);
 

@@ -60,6 +60,15 @@ CMLGraph_t cml_ir_get_or_create_context(void) {
 }
 
 /**
+ * Active auto-capture graph, else this thread's IR context, or NULL if none exists yet.
+ * @return (CMLGraph_t)
+ */
+CMLGraph_t cml_ir_peek_context(void) {
+    CMLGraph_t auto_capture_ir = cml_ir_get_auto_capture_context();
+    return auto_capture_ir ? auto_capture_ir : tls_ir_context;
+}
+
+/**
  * Set the thread-local IR context.
  * @param ir (CMLGraph_t)
  * @return (void)

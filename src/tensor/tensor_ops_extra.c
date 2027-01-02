@@ -515,14 +515,8 @@ typedef enum { CML_IP_ADD, CML_IP_SUB, CML_IP_MUL, CML_IP_DIV } CMLInplaceKind;
  * @return (int)
  */
 static int inplace_flush_readers(CMLGraph_t ir, Tensor* t) {
-    for (struct IRNode* n = ir ? ir->head : NULL; n; n = n->next) {
-        if (n->is_executed)
-            continue;
-        for (int i = 0; i < n->num_inputs; i++)
-            if (n->inputs[i] == t)
-                return cml_ir_execute(ir);
-    }
-    return 0;
+    (void)ir;
+    return tensor_flush_pending_readers(t);
 }
 
 /**

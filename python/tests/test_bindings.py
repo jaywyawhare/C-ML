@@ -485,6 +485,69 @@ def test_negative_dim_is_an_axis_not_all(name):
         getattr(t, name)(2)
 
 
+def test_element_write_does_not_change_pending_reader():
+    x = cml.ones([2, 2])
+    y = x * 2
+    x[0, 0] = 5
+    np.testing.assert_array_equal(y.numpy(), np.full((2, 2), 2.0, dtype=np.float32))
+    assert float(x.numpy()[0, 0]) == 5.0
+    z = x * 2
+    assert float(z.numpy()[0, 0]) == 10.0
+
+
+def test_row_write_does_not_change_pending_reader():
+    x = cml.ones([2, 2])
+    y = x * 2
+    x[0] = 5
+    np.testing.assert_array_equal(y.numpy()[0], [2.0, 2.0])
+    np.testing.assert_array_equal(x.numpy()[0], [5.0, 5.0])
+
+
+def test_view_alias_write_does_not_change_pending_reader():
+    x = cml.ones([2, 2])
+    x.numpy()
+    v = x.reshape([4])
+    v.numpy()
+    y = x * 2
+    v[0] = 5
+    assert float(y.numpy()[0, 0]) == 2.0
+    assert float(x.numpy()[0, 0]) == 5.0
+
+
+def test_several_pending_readers_see_old_values():
+    x = cml.ones([2, 2])
+    y = x * 2
+    z = x * 3
+    x[0, 0] = 5
+    assert float(y.numpy()[0, 0]) == 2.0
+    assert float(z.numpy()[0, 0]) == 3.0
+
+
+def test_chained_graph_sees_old_values_after_write():
+    x = cml.ones([2, 2])
+    y = x * 2
+    z = y + 2
+    x[0, 0] = 5
+    assert float(z.numpy()[0, 0]) == 4.0
+
+
+def test_write_with_no_pending_reader_stays_visible():
+    x = cml.ones([2, 2])
+    x[0, 0] = 5
+    y = x * 2
+    assert float(y.numpy()[0, 0]) == 10.0
+
+
+def test_autograd_after_write_uses_old_forward_value():
+    x = cml.ones([2, 2])
+    x.requires_grad = True
+    y = x * 2
+    x[0, 0] = 5
+    assert float(y.numpy()[0, 0]) == 2.0
+    y.sum().backward()
+    np.testing.assert_array_equal(x.grad.numpy(), np.full((2, 2), 2.0, dtype=np.float32))
+
+
 def test_log_softmax_keeps_finite_values_far_from_the_max():
     x = np.array([[0.0, 200.0, -200.0]], dtype=np.float32)
     out = cml.Tensor.from_numpy(x).log_softmax(-1).numpy()

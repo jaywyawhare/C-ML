@@ -1362,10 +1362,85 @@ void tensor_track_writes(Tensor* t) {
         t->write_tracked = true;
 }
 
-int tensor_before_write(Tensor* t) {
-    if (!t || !t->storage || !t->storage->snapshots)
+/**
+ * True when a and b are the same tensor or share a buffer through a view or storage alias.
+ * @param a (const Tensor*)
+ * @param b (const Tensor*)
+ * @return (int)
+ */
+static int tensor_alias(const Tensor* a, const Tensor* b) {
+    const Tensor* ar;
+    const Tensor* br;
+    if (!a || !b)
         return 0;
-    int rc = t->snapshot_link ? tensor_make_owned_contiguous(t) : storage_copy_out(t->storage);
+    if (a == b)
+        return 1;
+    ar = a->base ? a->base : a;
+    br = b->base ? b->base : b;
+    if (ar == br)
+        return 1;
+    if (a->storage && a->storage == b->storage)
+        return 1;
+    if (ar->storage && ar->storage == br->storage)
+        return 1;
+    return a->data && a->data == b->data;
+}
+
+/**
+ * Execute ir when a pending node still reads t or an alias of t; 0 on success.
+ * @param ir (CMLGraph_t)
+ * @param t (Tensor*)
+ * @return (int)
+ */
+static int flush_graph_readers(CMLGraph_t ir, Tensor* t) {
+    struct IRNode* n;
+    int i;
+    if (!ir || !t)
+        return 0;
+    for (n = cml_ir_first_pending(ir, NULL); n; n = n->next) {
+        if (n->is_executed || !n->inputs)
+            continue;
+        for (i = 0; i < n->num_inputs; i++)
+            if (tensor_alias(n->inputs[i], t))
+                return cml_ir_execute(ir);
+    }
+    return 0;
+}
+
+/**
+ * Run pending graph ops that still read t or an alias of t, so a write cannot change their inputs.
+ * @param t (Tensor*)
+ * @return (int) - 0, or -1 when execution fails
+ */
+int tensor_flush_pending_readers(Tensor* t) {
+    static __thread int busy;
+    CMLGraph_t current;
+    int rc = 0;
+    if (!t || busy)
+        return 0;
+    current = cml_ir_peek_context();
+    if (!t->ir_context && !current)
+        return 0;
+    busy = 1;
+    if (t->ir_context)
+        rc = flush_graph_readers(t->ir_context, t);
+    if (rc == 0 && current && current != t->ir_context)
+        rc = flush_graph_readers(current, t);
+    busy = 0;
+    if (rc != 0)
+        LOG_ERROR("failed to run pending ops that read a tensor ahead of a write");
+    return rc;
+}
+
+int tensor_before_write(Tensor* t) {
+    int rc;
+    if (!t)
+        return 0;
+    if (tensor_flush_pending_readers(t) != 0)
+        return -1;
+    if (!t->storage || !t->storage->snapshots)
+        return 0;
+    rc = t->snapshot_link ? tensor_make_owned_contiguous(t) : storage_copy_out(t->storage);
     if (rc != 0)
         LOG_ERROR("out of memory copying a slice ahead of a write to its source");
     return rc;
@@ -2552,6 +2627,8 @@ int tensor_assign(Tensor* t, Tensor* src) {
     }
 
     if (!tensor_data_ptr(src))
+        return -1;
+    if (tensor_before_write(t) != 0)
         return -1;
 
     size_t nbytes = t->numel * cml_dtype_size(t->dtype);

@@ -22,6 +22,11 @@ CMLGraph_t cml_ir_get_auto_capture_context(void);
  * @return (CMLGraph_t) - NULL on allocation failure
  */
 CMLGraph_t cml_ir_get_or_create_context(void);
+/**
+ * Active auto-capture graph, else this thread's IR context, or NULL if none exists yet.
+ * @return (CMLGraph_t)
+ */
+CMLGraph_t cml_ir_peek_context(void);
 void cml_ir_set_global_context(CMLGraph_t ir);
 
 /**
