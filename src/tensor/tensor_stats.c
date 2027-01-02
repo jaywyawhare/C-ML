@@ -700,6 +700,16 @@ float tensor_mahalanobis_distance(Tensor* a, Tensor* b, Tensor* vi) {
     return (float)sqrt(s > 0.0 ? s : 0.0);
 }
 
+typedef struct {
+    int label, at;
+} CMLLabelAt;
+
+/** Ascending comparator over labels for qsort. */
+static int label_at_cmp(const void* x, const void* y) {
+    int a = ((const CMLLabelAt*)x)->label, b = ((const CMLLabelAt*)y)->label;
+    return (a > b) - (a < b);
+}
+
 /**
  * Mean silhouette score of a clustering: x is [samples,features], labels is [samples].
  * @param x (Tensor*)
@@ -723,51 +733,45 @@ float tensor_silhouette_score(Tensor* x, Tensor* labels) {
     }
     for (int i = 0; i < n; i++)
         lab[i] = (int)(num_at(labels, i) + 0.5f);
-    double total = 0.0;
-    int counted  = 0;
-    for (int i = 0; i < n; i++) {
-        int own = 0;
-        for (int j = 0; j < n; j++)
-            if (j != i && lab[j] == lab[i])
-                own++;
-        if (own == 0)
+    int clusters      = 0;
+    int* first        = cml_malloc((size_t)n * sizeof(int));
+    int* size         = cml_calloc((size_t)n, sizeof(int));
+    double* sum       = cml_malloc((size_t)n * sizeof(double));
+    CMLLabelAt* order = cml_malloc((size_t)n * sizeof(CMLLabelAt));
+    double total      = 0.0;
+    int counted       = 0;
+    bool ready        = first && size && sum && order;
+    for (int i = 0; ready && i < n; i++)
+        order[i] = (CMLLabelAt){lab[i], i};
+    if (ready)
+        qsort(order, (size_t)n, sizeof(CMLLabelAt), label_at_cmp);
+    for (int i = 0; ready && i < n; i++) {
+        clusters += i == 0 || order[i].label != order[i - 1].label;
+        first[order[i].at] = clusters - 1;
+        size[clusters - 1]++;
+    }
+    for (int i = 0; ready && i < n; i++) {
+        int own = first[i];
+        if (size[own] < 2)
             continue;
-        double a = 0.0, b = INFINITY;
+        memset(sum, 0, (size_t)clusters * sizeof(double));
         for (int j = 0; j < n; j++)
-            if (j != i && lab[j] == lab[i])
-                a += dist[(size_t)i * n + j];
-        a /= own;
-        for (int c = 0; c < n; c++) {
-            int cl = lab[c];
-            if (cl == lab[i])
-                continue;
-            int seen = 0;
-            for (int t = 0; t < c; t++)
-                if (lab[t] == cl) {
-                    seen = 1;
-                    break;
-                }
-            if (seen)
-                continue;
-            double sum = 0.0;
-            int cnt    = 0;
-            for (int j = 0; j < n; j++)
-                if (lab[j] == cl) {
-                    sum += dist[(size_t)i * n + j];
-                    cnt++;
-                }
-            if (cnt > 0) {
-                double mean = sum / cnt;
-                if (mean < b)
-                    b = mean;
-            }
-        }
+            if (j != i)
+                sum[first[j]] += dist[(size_t)i * n + j];
+        double a = sum[own] / (size[own] - 1), b = INFINITY;
+        for (int c = 0; c < clusters; c++)
+            if (c != own && sum[c] / size[c] < b)
+                b = sum[c] / size[c];
         double denom = a > b ? a : b;
         if (denom > 0.0) {
             total += (b - a) / denom;
             counted++;
         }
     }
+    cml_free(first);
+    cml_free(size);
+    cml_free(sum);
+    cml_free(order);
     cml_free(lab);
     cml_free(dist);
     return counted ? (float)(total / counted) : 0.0f;
