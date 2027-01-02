@@ -1,3 +1,4 @@
+#include <string.h>
 #include "core/metrics.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
@@ -383,32 +384,51 @@ float cml_average_precision(const int* y_true, const float* y_score, int n) {
     return (float)ap;
 }
 
+/** Lexicographic order of two n-grams. */
+static int ngram_cmp(const int* a, const int* b, int n) {
+    for (int i = 0; i < n; i++)
+        if (a[i] != b[i])
+            return a[i] < b[i] ? -1 : 1;
+    return 0;
+}
+
+/** Merge sort of n-gram pointers, with t as scratch of the same length. */
+static void ngram_sort(const int** v, const int** t, int count, int n) {
+    if (count < 2)
+        return;
+    int half = count / 2;
+    ngram_sort(v, t, half, n);
+    ngram_sort(v + half, t, count - half, n);
+    memcpy(t, v, (size_t)half * sizeof(*v));
+    for (int i = 0, j = half, k = 0; i < half; k++)
+        v[k] = j < count && ngram_cmp(v[j], t[i], n) < 0 ? v[j++] : t[i++];
+}
+
 static int clipped_ngram_matches(const int* cand, int cl, const int* ref, int rl, int n) {
     int cand_ng = cl - n + 1, ref_ng = rl - n + 1;
     if (cand_ng <= 0 || ref_ng <= 0)
         return 0;
-    char* used = cml_calloc((size_t)ref_ng, 1);
-    if (!used)
-        return 0;
-    int matched = 0;
-    for (int i = 0; i < cand_ng; i++) {
-        for (int j = 0; j < ref_ng; j++) {
-            if (used[j])
-                continue;
-            int eq = 1;
-            for (int t = 0; t < n; t++)
-                if (cand[i + t] != ref[j + t]) {
-                    eq = 0;
-                    break;
-                }
-            if (eq) {
-                used[j] = 1;
-                matched++;
-                break;
-            }
+    const int** c = cml_malloc((size_t)cand_ng * sizeof(int*));
+    const int** r = cml_malloc((size_t)ref_ng * sizeof(int*));
+    const int** t = cml_malloc((size_t)(cand_ng > ref_ng ? cand_ng : ref_ng) * sizeof(int*));
+    int matched   = 0;
+    if (c && r && t) {
+        for (int i = 0; i < cand_ng; i++)
+            c[i] = cand + i;
+        for (int j = 0; j < ref_ng; j++)
+            r[j] = ref + j;
+        ngram_sort(c, t, cand_ng, n);
+        ngram_sort(r, t, ref_ng, n);
+        for (int i = 0, j = 0; i < cand_ng && j < ref_ng;) {
+            int order = ngram_cmp(c[i], r[j], n);
+            matched += order == 0;
+            i += order <= 0;
+            j += order >= 0;
         }
     }
-    cml_free(used);
+    cml_free(c);
+    cml_free(r);
+    cml_free(t);
     return matched;
 }
 
