@@ -493,35 +493,39 @@ static void reflect_rows(double* a, int rows, int cols, int stride, const double
  * @return (bool)
  */
 static bool host_qr(const double* a, int m, int n, double** Q, double** R) {
-    int k     = m < n ? m : n;
-    double* r = cml_malloc((size_t)m * n * sizeof(double));
-    double* q = cml_malloc((size_t)m * k * sizeof(double) + 1);
-    double* h = identity(m);
-    double* v = cml_malloc(((size_t)m + (m > n ? m : n)) * sizeof(double));
-    bool ok   = r && q && h && v;
+    int k       = m < n ? m : n;
+    double* r   = cml_malloc((size_t)m * n * sizeof(double));
+    double* q   = cml_calloc((size_t)m * k, sizeof(double));
+    double* v   = cml_calloc((size_t)k * m, sizeof(double));
+    double* vv  = cml_calloc((size_t)k, sizeof(double));
+    double* dot = cml_malloc((size_t)n * sizeof(double));
+    bool ok     = r && q && v && vv && dot;
     if (ok)
         memcpy(r, a, (size_t)m * n * sizeof(double));
     for (int j = 0; ok && j < k; j++) {
-        double norm = 0.0, vv = 0.0;
+        double* vj  = v + (size_t)j * m;
+        double norm = 0.0;
         for (int i = j; i < m; i++) {
-            v[i] = r[(size_t)i * n + j];
-            norm += v[i] * v[i];
+            vj[i] = r[(size_t)i * n + j];
+            norm += vj[i] * vj[i];
         }
-        v[j] += r[(size_t)j * n + j] >= 0.0 ? sqrt(norm) : -sqrt(norm);
+        vj[j] += r[(size_t)j * n + j] >= 0.0 ? sqrt(norm) : -sqrt(norm);
         for (int i = j; i < m; i++)
-            vv += v[i] * v[i];
-        if (!(vv > 0.0))
+            vv[j] += vj[i] * vj[i];
+        if (!(vv[j] > 0.0))
             continue;
-        reflect_rows(r + (size_t)j * n + j, m - j, n - j, n, v + j, vv, v + m);
+        reflect_rows(r + (size_t)j * n + j, m - j, n - j, n, vj + j, vv[j], dot);
         for (int i = j + 1; i < m; i++)
             r[(size_t)i * n + j] = 0.0;
-        reflect_rows(h + (size_t)j * m, m - j, m, m, v + j, vv, v + m);
     }
+    for (int j = 0; ok && j < k; j++)
+        q[(size_t)j * k + j] = 1.0;
+    for (int j = k - 1; ok && j >= 0; j--)
+        if (vv[j] > 0.0)
+            reflect_rows(q + (size_t)j * k + j, m - j, k - j, k, v + (size_t)j * m + j, vv[j], dot);
     cml_free(v);
-    for (int i = 0; ok && i < m; i++)
-        for (int j = 0; j < k; j++)
-            q[(size_t)i * k + j] = h[(size_t)j * m + i];
-    cml_free(h);
+    cml_free(vv);
+    cml_free(dot);
     if (!ok) {
         cml_free(r);
         cml_free(q);
