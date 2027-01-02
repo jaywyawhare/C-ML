@@ -456,6 +456,9 @@ def test_row_assignment_size_mismatch_raises(size):
     ([1, 2], slice(None), [0, 3]), (1, slice(None), [0, 1, 1]), ([2, 0], 1),
     (np.array([True, False, True, False]), [0, 1]), (None, [0, 1], [1, 0]),
     (np.array([], np.int64), np.array([], np.int64)),
+    ([[0, 1]], -1), ([[1], [0]], slice(1, None)), (slice(None), 0, np.array([True, False, True, True])),
+    (np.zeros(4, bool),), (Ellipsis, np.eye(5, 4, dtype=bool)), ([0, 1], Ellipsis, [1, 2]),
+    (0, np.eye(5, 4, dtype=bool)),
 ])
 def test_integer_array_indexing_matches_numpy(idx):
     a = np.arange(4 * 5 * 4, dtype=np.float32).reshape(4, 5, 4)

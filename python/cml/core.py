@@ -1568,22 +1568,6 @@ class Tensor:
                                           "step": c_step, "num_dims": len(shp)})
         return Tensor(lib.uop_slice(self._tensor, params))
 
-    def _gather_indices(self, indices, dim: int) -> "Tensor":
-        """Lazily gather along ``dim`` with an integer index array.
-
-        uop_gather puts the index dims first, so ``dim`` is moved to the front and back."""
-        idx = Tensor.from_numpy(
-            np.asarray(indices, dtype=np.float32).reshape(-1))
-        if dim == 0:
-            return Tensor(lib.uop_gather(self._tensor, idx._tensor, 0))
-        t = self
-        for ax in range(dim, 0, -1):
-            t = t.transpose(ax - 1, ax)
-        g = Tensor(lib.uop_gather(t._tensor, idx._tensor, 0))
-        for ax in range(1, dim + 1):
-            g = g.transpose(ax - 1, ax)
-        return g
-
     def _row_index(self, idx: int) -> int:
         """Non-negative index into dim 0; raises IndexError when out of range."""
         shape = self.shape
@@ -1639,34 +1623,34 @@ class Tensor:
         t = Tensor(lib.uop_shrink(self._tensor, starts, ends, nd))
         return t if len(kept) == nd else t.reshape(kept)
 
-    def _paired_index(self, items) -> Optional["Tensor"]:
-        """NumPy integer-array indexing over several dims as one flat gather, else None."""
-        arraylike = (list, np.ndarray, Tensor)
-        n_arraylike = sum(isinstance(it, arraylike) for it in items)
-        n_int = sum(isinstance(it, (int, np.integer)) for it in items)
-        if not n_arraylike or n_arraylike + n_int < 2:
+    @staticmethod
+    def _index_array(item):
+        """A list, array or tensor index as a bool or int64 array (int if 0-d), else unchanged."""
+        if not isinstance(item, (list, np.ndarray, Tensor)):
+            return item
+        arr = item.numpy() if isinstance(item, Tensor) else np.asarray(item)
+        is_mask = arr.dtype == bool or (
+            arr.dtype.kind == "f" and arr.ndim > 0 and arr.size > 0
+            and bool(((arr == 0) | (arr == 1)).all()))
+        if is_mask:
+            return arr.astype(bool)
+        return arr.astype(np.int64) if arr.ndim else int(arr)
+
+    def _array_index(self, items) -> Optional["Tensor"]:
+        """NumPy integer-array and mask indexing as one flat gather, else None."""
+        if not any(isinstance(it, np.ndarray) for it in items):
             return None
-        parsed, n_arrays = [], 0
+        only = items[0] if len(items) == 1 else None
+        if only is not None and only.dtype == bool and only.shape == self.shape and only.any():
+            return self.masked_select(Tensor.from_numpy(only.astype(np.float32)))
+        parsed = []
         for item in items:
-            if isinstance(item, (list, np.ndarray, Tensor)):
-                arr = item.numpy() if isinstance(item, Tensor) else np.asarray(item)
-                is_mask = arr.dtype == bool or (
-                    arr.dtype.kind == "f" and arr.size > 0
-                    and bool(((arr == 0) | (arr == 1)).all()))
-                if arr.ndim == 0:
-                    parsed.append(arr.astype(np.int64))
-                    continue
-                n_arrays += 1
-                parsed.append(arr.astype(bool) if is_mask else arr.astype(np.int64))
-            elif isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+            if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
                 parsed.append(np.asarray(item, dtype=np.int64))
-            elif item is None or isinstance(item, slice):
+            elif item is None or isinstance(item, (slice, np.ndarray)):
                 parsed.append(item)
             else:
                 return None
-        spots = [p for p, it in enumerate(parsed) if isinstance(it, np.ndarray)]
-        if not n_arrays or (n_arrays == 1 and spots[-1] - spots[0] == len(spots) - 1):
-            return None
 
         shape = self.shape
         basic, arrays, adv, dim = [], [], [], 0
@@ -1742,21 +1726,24 @@ class Tensor:
         items = idx if isinstance(idx, tuple) else (idx,)
         nd = self.ndim
 
+        items = tuple(self._index_array(it) for it in items)
         n_ellipsis = sum(1 for it in items if it is Ellipsis)
         if n_ellipsis > 1:
             raise IndexError("an index can only have a single ellipsis ('...')")
         if n_ellipsis:
-            pos = items.index(Ellipsis)
-            fill = (slice(None),) * (nd + 1 - sum(it is not None for it in items))
+            pos = next(i for i, it in enumerate(items) if it is Ellipsis)
+            used = sum(it.ndim if isinstance(it, np.ndarray) and it.dtype == bool else 1
+                       for it in items if it is not None and it is not Ellipsis)
+            fill = (slice(None),) * (nd - used)
             items = items[:pos] + fill + items[pos + 1:]
 
         view = self._basic_view(items)
         if view is not None:
             return view
 
-        paired = self._paired_index(items)
-        if paired is not None:
-            return paired
+        gathered = self._array_index(items)
+        if gathered is not None:
+            return gathered
 
         copies = any(not (it is None or isinstance(it, slice) and it.step in (None, 1))
                      for it in items)
@@ -1792,50 +1779,6 @@ class Tensor:
                     t = t._shrink_dim(dim, s, max(s, e), st)
                 dim += 1
                 continue
-
-            if isinstance(item, (list, np.ndarray, Tensor)):
-                if isinstance(item, Tensor):
-                    arr = item.numpy()
-                else:
-                    arr = np.asarray(item)
-                is_mask = arr.dtype == bool or (
-                    arr.dtype.kind == "f" and arr.size > 0
-                    and bool(((arr == 0) | (arr == 1)).all()))
-                if is_mask:
-                    if arr.ndim == len(t.shape) - dim:
-                        mt = item if isinstance(item, Tensor) else \
-                            Tensor.from_numpy(arr.astype(np.float32))
-                        return Tensor(lib.cml_masked_select(t._tensor, mt._tensor))
-                    sel = np.nonzero(arr.astype(bool))[0]
-                    t = t._gather_indices(sel, dim)
-                    dim += 1
-                    continue
-                elif arr.ndim == 0:
-                    i = int(arr)
-                    if i < 0:
-                        i += size
-                    if i < 0 or i >= size:
-                        raise IndexError(f"index {arr} out of range for dimension {dim}")
-                    t = t._shrink_dim(dim, i, i + 1).squeeze(dim)
-                    continue
-                elif arr.ndim >= 1:
-                    sel = arr.astype(np.int64)
-                    if np.any((sel < -size) | (sel >= size)):
-                        raise IndexError(
-                            f"index out of range for dimension {dim} with size {size}")
-                    sel = np.where(sel < 0, sel + size, sel)
-                    rest = tuple(t.shape[dim + 1:])
-                    t = t._gather_indices(sel.reshape(-1), dim)
-                    want = tuple(int(v) for v in arr.shape) + rest
-                    if dim == 0 and t.shape != want:
-                        t = t.reshape(want)
-                    elif dim > 0:
-                        want = tuple(t.shape[:dim]) + \
-                            tuple(int(v) for v in arr.shape) + rest
-                        if t.shape != want:
-                            t = t.reshape(want)
-                    dim += 1
-                    continue
 
             return Tensor.from_numpy(self.numpy()[idx])
 
