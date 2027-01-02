@@ -545,6 +545,51 @@ static int test_half(void) {
     return ok;
 }
 
+/**
+ * Grouped, strided, padded conv with bias in one float dtype against a direct loop.
+ * @param dt (DType)
+ * @return (int)
+ */
+static int conv_matches_direct(DType dt) {
+    enum { B = 2, C = 4, H = 5, W = 19, O = 6, OH = 3, OW = 10 };
+    float x[B * C * H * W], w[O * 2 * 3 * 3], bias[O];
+    for (int i = 0; i < B * C * H * W; i++)
+        x[i] = (float)(i % 7 - 3);
+    for (int i = 0; i < O * 2 * 3 * 3; i++)
+        w[i] = (float)(i % 5 - 2) * 0.5f;
+    for (int i = 0; i < O; i++)
+        bias[i] = (float)i;
+    Tensor* xf = tensor_from_data(x, (int[]){B, C, H, W}, 4, &cpu_f32);
+    Tensor* wf = tensor_from_data(w, (int[]){O, 2, 3, 3}, 4, &cpu_f32);
+    Tensor* bf = tensor_from_data(bias, (int[]){O}, 1, &cpu_f32);
+    Tensor* xt = tensor_cast(xf, dt);
+    Tensor* wt = tensor_cast(wf, dt);
+    Tensor* bt = tensor_cast(bf, dt);
+    int two[] = {2, 2}, one[] = {1, 1};
+    Conv2DParams p = {.stride = two, .padding = one, .dilation = one, .groups = 2, .bias = true};
+    Tensor* c      = uop_conv2d(xt, wt, bt, &p);
+    tensor_ensure_executed(c);
+    int ok = c && c->dtype == dt && c->numel == B * O * OH * OW;
+    for (int i = 0; ok && i < B * O * OH * OW; i++) {
+        int ow = i % OW, oh = i / OW % OH, oc = i / (OW * OH) % O, b = i / (OW * OH * O);
+        float sum = bias[oc];
+        for (int t = 0; t < 2 * 3 * 3; t++) {
+            int ic = oc / (O / 2) * 2 + t / 9, ih = oh * 2 - 1 + t / 3 % 3, iw = ow * 2 - 1 + t % 3;
+            if (ih >= 0 && ih < H && iw >= 0 && iw < W)
+                sum += x[((b * C + ic) * H + ih) * W + iw] * w[oc * 18 + t];
+        }
+        ok = fabsf(tensor_get_float(c, i) - sum) <= 1e-2f * (1.0f + fabsf(sum));
+    }
+    tensor_free(xf);
+    tensor_free(wf);
+    tensor_free(bf);
+    tensor_free(xt);
+    tensor_free(wt);
+    tensor_free(bt);
+    tensor_free(c);
+    return ok;
+}
+
 int main(void) {
     printf("=== multi-dtype compute: f64 + integers ===\n");
     CHECK("f64_arith", test_f64_arith());
@@ -563,5 +608,8 @@ int main(void) {
     CHECK("matmul", test_matmul());
     CHECK("conv2d", test_conv2d());
     CHECK("half_f16_bf16", test_half());
+    CHECK("conv2d_f64", conv_matches_direct(DTYPE_FLOAT64));
+    CHECK("conv2d_f16", conv_matches_direct(DTYPE_FLOAT16));
+    CHECK("conv2d_bf16", conv_matches_direct(DTYPE_BFLOAT16));
     return TEST_SUMMARY();
 }

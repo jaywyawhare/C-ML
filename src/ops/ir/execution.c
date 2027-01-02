@@ -1348,8 +1348,7 @@ static int cpu_matmul_generic(const void* A, const void* B, void* C, int batch, 
 }
 
 /**
- * Run direct conv2d for non-float32, non-half dtypes, with groups, stride, padding, dilation and
- * bias.
+ * Run direct integer conv2d with groups, stride, padding, dilation and bias.
  * @param node (struct IRNode*)
  * @param dt (DType)
  * @return (int)
@@ -1423,9 +1422,6 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
 #define CML_CONV_T(CTYPE, ACC) CML_CONV(CTYPE, ACC, (ACC), (CTYPE))
 
     switch (dt) {
-    case DTYPE_FLOAT64:
-        CML_CONV_T(double, double);
-        return 0;
     case DTYPE_INT64:
         CML_CONV_T(int64_t, int64_t);
         return 0;
@@ -4731,22 +4727,26 @@ static bool conv_lane_inside(const ConvJob* j, const ConvPanel* pn, const ConvTa
  * @param buf (float*) - [n, SIMD_PANEL]
  * @return (void)
  */
-static void conv_gather(const ConvJob* j, const ConvPanel* pn, const float* image, size_t tap,
-                        size_t n, float* buf) {
-    ConvTap t = conv_tap_at(j, tap);
-    for (size_t i = 0; i < n; i++, buf += SIMD_PANEL, conv_tap_next(j, &t)) {
-        ptrdiff_t off;
-        bool inside = conv_tap_inside(j, pn, &t, &off);
-        if (inside && pn->run)
-            memcpy(buf, image + (off + pn->off[0]), SIMD_PANEL * sizeof(float));
-        else if (inside)
-            for (size_t l = 0; l < pn->cols; l++)
-                buf[l] = image[off + pn->off[l]];
-        else
-            for (size_t l = 0; l < pn->cols; l++)
-                buf[l] = conv_lane_inside(j, pn, &t, l) ? image[off + pn->off[l]] : 0.0f;
+#define CONV_GATHER(NAME, T)                                                                       \
+    static void NAME(const ConvJob* j, const ConvPanel* pn, const T* image, size_t tap, size_t n,  \
+                     T* buf) {                                                                     \
+        ConvTap t = conv_tap_at(j, tap);                                                           \
+        for (size_t i = 0; i < n; i++, buf += SIMD_PANEL, conv_tap_next(j, &t)) {                  \
+            ptrdiff_t off;                                                                         \
+            bool inside = conv_tap_inside(j, pn, &t, &off);                                        \
+            if (inside && pn->run)                                                                 \
+                memcpy(buf, image + (off + pn->off[0]), SIMD_PANEL * sizeof(T));                   \
+            else if (inside)                                                                       \
+                for (size_t l = 0; l < pn->cols; l++)                                              \
+                    buf[l] = image[off + pn->off[l]];                                              \
+            else                                                                                   \
+                for (size_t l = 0; l < pn->cols; l++)                                              \
+                    buf[l] = conv_lane_inside(j, pn, &t, l) ? image[off + pn->off[l]] : 0;         \
+        }                                                                                          \
     }
-}
+
+CONV_GATHER(conv_gather, float)
+CONV_GATHER(conv_gather_f64, double)
 
 /**
  * Add taps [tap, tap + n) of a panel's windows into the image, the adjoint of conv_gather.
@@ -4783,31 +4783,53 @@ static void conv_scatter(const ConvJob* j, const ConvPanel* pn, float* image, si
  * @param end (size_t)
  * @return (void)
  */
-static void conv_task(void* data, size_t start, size_t end) {
-    const ConvJob* j                                = data;
-    _Alignas(64) float buf[CONV_DEPTH * SIMD_PANEL] = {0};
-    size_t panels = (j->positions + SIMD_PANEL - 1) / SIMD_PANEL, depth = j->ic * j->taps;
-    size_t chunks = (j->oc + j->chunk - 1) / j->chunk;
-    for (size_t u = start, step; u < end; u += step) {
-        size_t chunk = u % chunks, first = u / chunks % panels * SIMD_PANEL;
-        size_t image = u / chunks / panels, row = chunk * j->chunk;
-        step           = end - u < chunks - chunk ? end - u : chunks - chunk;
-        size_t limit   = row + step * j->chunk < j->oc ? row + step * j->chunk : j->oc;
-        size_t channel = image % j->groups * j->oc + row;
-        float* out     = j->dst + (image * j->oc + row) * j->positions + first;
-        ConvPanel pn;
-        conv_panel_init(j, first, &pn);
-        for (size_t r = 0; r < limit - row; r++)
-            for (size_t l = 0; l < pn.cols; l++)
-                out[r * j->positions + l] = j->bias ? j->bias[channel + r] : 0.0f;
-        for (size_t k = 0; k < depth; k += CONV_DEPTH) {
-            size_t n = depth - k < CONV_DEPTH ? depth - k : CONV_DEPTH;
-            conv_gather(j, &pn, j->src + image * j->ic * j->in_size, k, n, buf);
-            simd_panel_gemm_f32(j->w + channel * depth + k, depth, 1, buf, out, j->positions,
-                                limit - row, n, pn.cols);
-        }
+#define CONV_TASK(NAME, T, GATHER, GEMM)                                                           \
+    static void NAME(void* data, size_t start, size_t end) {                                       \
+        const ConvJob* j                            = data;                                        \
+        _Alignas(64) T buf[CONV_DEPTH * SIMD_PANEL] = {0};                                         \
+        const T *src = (const void*)j->src, *w = (const void*)j->w, *bias = (const void*)j->bias;  \
+        size_t panels = (j->positions + SIMD_PANEL - 1) / SIMD_PANEL, depth = j->ic * j->taps;     \
+        size_t chunks = (j->oc + j->chunk - 1) / j->chunk;                                         \
+        for (size_t u = start, step; u < end; u += step) {                                         \
+            size_t chunk = u % chunks, first = u / chunks % panels * SIMD_PANEL;                   \
+            size_t image = u / chunks / panels, row = chunk * j->chunk;                            \
+            step           = end - u < chunks - chunk ? end - u : chunks - chunk;                  \
+            size_t limit   = row + step * j->chunk < j->oc ? row + step * j->chunk : j->oc;        \
+            size_t channel = image % j->groups * j->oc + row;                                      \
+            T* out         = (T*)(void*)j->dst + (image * j->oc + row) * j->positions + first;     \
+            ConvPanel pn;                                                                          \
+            conv_panel_init(j, first, &pn);                                                        \
+            for (size_t r = 0; r < limit - row; r++)                                               \
+                for (size_t l = 0; l < pn.cols; l++)                                               \
+                    out[r * j->positions + l] = bias ? bias[channel + r] : 0;                      \
+            for (size_t k = 0; k < depth; k += CONV_DEPTH) {                                       \
+                size_t n = depth - k < CONV_DEPTH ? depth - k : CONV_DEPTH;                        \
+                GATHER(j, &pn, src + image * j->ic * j->in_size, k, n, buf);                       \
+                GEMM(w + channel * depth + k, depth, buf, out, j->positions, limit - row, n,       \
+                     pn.cols);                                                                     \
+            }                                                                                      \
+        }                                                                                          \
     }
+
+/**
+ * simd_panel_gemm_f32 with unit column stride, matching the f64 kernel's signature.
+ * @param a (const float*)
+ * @param rs (size_t)
+ * @param b (const float*)
+ * @param c (float*)
+ * @param ldc (size_t)
+ * @param rows (size_t)
+ * @param depth (size_t)
+ * @param cols (size_t)
+ * @return (void)
+ */
+static inline void conv_gemm_f32(const float* a, size_t rs, const float* b, float* c, size_t ldc,
+                                 size_t rows, size_t depth, size_t cols) {
+    simd_panel_gemm_f32(a, rs, 1, b, c, ldc, rows, depth, cols);
 }
+
+CONV_TASK(conv_task, float, conv_gather, conv_gemm_f32)
+CONV_TASK(conv_task_f64, double, conv_gather_f64, simd_panel_gemm_f64)
 
 /**
  * Run the adjoint of conv_task for units [start, end), each one chunk of image channels.
@@ -5345,9 +5367,9 @@ static void conv_run(ConvJob* j, bool winograd) {
 }
 
 /**
- * Float32 convolution or transposed convolution over 2 or 3 spatial axes.
+ * Float32 convolution or transposed convolution over 2 or 3 spatial axes, or a plain f64 one.
  * @param node (struct IRNode*)
- * @param out_data (float*)
+ * @param out_data (float*) - holds doubles when the output is f64
  * @return (int) - 0, or -1 on missing operands or parameters
  */
 static int cpu_conv_f32(struct IRNode* node, float* out_data) {
@@ -5405,6 +5427,14 @@ static int cpu_conv_f32(struct IRNode* node, float* out_data) {
         winograd = cml_flag(CML_FLAG_WINO) > 0;
     if (out->numel == 0)
         return 0;
+    if (out->dtype == DTYPE_FLOAT64) {
+        job.chunk = CONV_CHUNK;
+        cpu_parallel(conv_task_f64, &job,
+                     job.batch * job.groups * ((job.oc + CONV_CHUNK - 1) / CONV_CHUNK) *
+                         ((job.positions + SIMD_PANEL - 1) / SIMD_PANEL),
+                     job.batch * job.groups * job.positions * job.taps * job.ic * job.oc);
+        return 0;
+    }
     if (!transposed) {
         conv_run(&job, winograd);
         return 0;
@@ -5426,7 +5456,7 @@ static int cpu_conv_f32(struct IRNode* node, float* out_data) {
 }
 
 /**
- * Float convolution of a non-f32 node: f16 and bf16 are widened to f32, run there and narrowed.
+ * Float convolution of a non-f32 node: f64 runs directly, f16 and bf16 through f32.
  * @param node (struct IRNode*)
  * @return (int) - 0, or -1 on an unsupported dtype, mismatched operands or out of memory
  */
@@ -5434,6 +5464,12 @@ static int cpu_conv_float(struct IRNode* node) {
     Tensor* out = node->output;
     DType dt    = out->dtype;
     int n       = node->num_inputs >= 3 && node->inputs[2] ? 3 : 2;
+    if (dt == DTYPE_FLOAT64) {
+        for (int i = 0; i < n; i++)
+            if (node->inputs[i]->dtype != dt)
+                return -1;
+        return cpu_conv_f32(node, out->data);
+    }
     if (!is_half_dtype(dt))
         return -1;
     Tensor wide[3];

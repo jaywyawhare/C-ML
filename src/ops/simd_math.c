@@ -1116,6 +1116,57 @@ void simd_panel_gemm_f32(const float* a, size_t rs, size_t cs, const float* b, f
     }
 }
 
+/**
+ * Body of the f64 panel kernel for one or two rows, inlined into each instruction-set variant.
+ * @param a (const double*)
+ * @param rs (size_t)
+ * @param b (const double*)
+ * @param c (double*)
+ * @param ldc (size_t)
+ * @param rows (size_t)
+ * @param depth (size_t)
+ * @param cols (size_t)
+ * @return (void)
+ */
+static inline __attribute__((always_inline)) void panel_rows_f64(const double* a, size_t rs,
+                                                                 const double* restrict b,
+                                                                 double* c, size_t ldc, size_t rows,
+                                                                 size_t depth, size_t cols) {
+    double lo[SIMD_PANEL] = {0}, hi[SIMD_PANEL] = {0};
+    for (size_t k = 0; k < depth; k++, b += SIMD_PANEL) {
+        double x = a[k], y = rows > 1 ? a[rs + k] : 0.0;
+        for (int l = 0; l < SIMD_PANEL; l++)
+            lo[l] += x * b[l];
+        for (int l = 0; rows > 1 && l < SIMD_PANEL; l++)
+            hi[l] += y * b[l];
+    }
+    for (size_t l = 0; l < cols; l++)
+        c[l] += lo[l];
+    for (size_t l = 0; rows > 1 && l < cols; l++)
+        c[ldc + l] += hi[l];
+}
+
+/**
+ * Add A * B to the first `cols` columns of each row of C, for one packed f64 panel B.
+ * @param a (const double*) - element (r, k) at a[r * rs + k]
+ * @param rs (size_t)
+ * @param b (const double*) - [depth, SIMD_PANEL]
+ * @param c (double*)
+ * @param ldc (size_t)
+ * @param rows (size_t)
+ * @param depth (size_t)
+ * @param cols (size_t) - at most SIMD_PANEL
+ * @return (void)
+ */
+CML_SIMD_CLONES void simd_panel_gemm_f64(const double* a, size_t rs, const double* b, double* c,
+                                         size_t ldc, size_t rows, size_t depth, size_t cols) {
+    size_t r = 0;
+    for (; r + 2 <= rows; r += 2)
+        panel_rows_f64(a + r * rs, rs, b, c + r * ldc, ldc, 2, depth, cols);
+    if (r < rows)
+        panel_rows_f64(a + r * rs, rs, b, c + r * ldc, ldc, 1, depth, cols);
+}
+
 #ifdef LIBM_TARGET
 /**
  * AVX2 body of simd_fir_f32; returns how many leading elements it covered.

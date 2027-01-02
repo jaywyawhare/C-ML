@@ -84,6 +84,8 @@ void simd_transpose_f32(const float* in, float* out, int rows, int cols);
 
 void simd_panel_gemm_f32(const float* a, size_t rs, size_t cs, const float* b, float* c, size_t ldc,
                          size_t rows, size_t depth, size_t cols);
+void simd_panel_gemm_f64(const double* a, size_t rs, const double* b, double* c, size_t ldc,
+                         size_t rows, size_t depth, size_t cols);
 void simd_fir_f32(const float* in, const float* w, size_t taps, size_t dilation, float* out,
                   size_t n);
 
