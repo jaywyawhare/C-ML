@@ -169,16 +169,32 @@ Tensor* tensor_multinomial(Tensor* probs, int num_samples, bool replacement) {
             return NULL;
         }
 
-        for (int c = 0; c < num_categories; c++)
+        bool ascending = true;
+        for (int c = 0; c < num_categories; c++) {
             cumsum[c] /= total;
+            ascending &= c == 0 || cumsum[c] >= cumsum[c - 1];
+        }
 
-        bool* used = NULL;
+        bool* used   = NULL;
+        double* tree = NULL;
+        int top      = 1;
         if (!replacement) {
             used = (bool*)cml_calloc(num_categories, sizeof(bool));
-            if (!used) {
+            tree = (double*)cml_calloc((size_t)num_categories + 1, sizeof(double));
+            if (!used || !tree) {
+                cml_free(used);
+                cml_free(tree);
                 cml_free(cumsum);
                 tensor_free(output);
                 return NULL;
+            }
+            while (top <= num_categories / 2)
+                top *= 2;
+            for (int c = 1; c <= num_categories; c++) {
+                size_t idx = batched ? (size_t)b * num_categories + c - 1 : (size_t)(c - 1);
+                tree[c] += tensor_get_float(probs, idx);
+                if (c + (c & -c) <= num_categories)
+                    tree[c + (c & -c)] += tree[c];
             }
         }
 
@@ -188,25 +204,36 @@ Tensor* tensor_multinomial(Tensor* probs, int num_samples, bool replacement) {
             int selected = num_categories - 1;
 
             if (!replacement && used) {
-                float remaining = 0.0f;
-                for (int c = 0; c < num_categories; c++) {
-                    if (!used[c]) {
-                        size_t idx = batched ? (size_t)b * num_categories + c : (size_t)c;
-                        remaining += tensor_get_float(probs, idx);
+                double remaining = 0.0;
+                for (int c = num_categories; c > 0; c -= c & -c)
+                    remaining += tree[c];
+                double target = u * remaining;
+                int at        = 0;
+                for (int step = top; step > 0; step /= 2)
+                    if (at + step <= num_categories && tree[at + step] <= target) {
+                        at += step;
+                        target -= tree[at];
                     }
-                }
-                float target = u * remaining;
-                float acc    = 0.0f;
-                for (int c = 0; c < num_categories; c++) {
-                    if (used[c])
-                        continue;
-                    selected   = c;
-                    size_t idx = batched ? (size_t)b * num_categories + c : (size_t)c;
-                    acc += tensor_get_float(probs, idx);
-                    if (acc > target)
-                        break;
-                }
+                selected = at < num_categories ? at : num_categories - 1;
+                while (selected < num_categories - 1 && used[selected])
+                    selected++;
+                while (used[selected])
+                    selected--;
                 used[selected] = true;
+                size_t idx     = batched ? (size_t)b * num_categories + selected : (size_t)selected;
+                double weight  = tensor_get_float(probs, idx);
+                for (int c = selected + 1; c <= num_categories; c += c & -c)
+                    tree[c] -= weight;
+            } else if (ascending) {
+                int lo = 0, hi = num_categories;
+                while (lo < hi) {
+                    int mid = lo + (hi - lo) / 2;
+                    if (u < cumsum[mid])
+                        hi = mid;
+                    else
+                        lo = mid + 1;
+                }
+                selected = lo < num_categories ? lo : num_categories - 1;
             } else {
                 for (int c = 0; c < num_categories; c++) {
                     if (u < cumsum[c]) {
@@ -221,6 +248,7 @@ Tensor* tensor_multinomial(Tensor* probs, int num_samples, bool replacement) {
         }
 
         cml_free(used);
+        cml_free(tree);
     }
 
     cml_free(cumsum);
@@ -472,29 +500,46 @@ Tensor* tensor_einsum(const char* equation, Tensor** tensors, int num_tensors) {
         size[c]--;
     for (int i = 0; i < num_tensors; i++)
         einsum_diagonals(&in[i]);
-    for (int i = 0; i < num_tensors; i++) {
-        char keep[128];
+    for (int left = num_tensors; left > 0; left--) {
+        int a = 0, b = left > 1 ? 1 : 0;
+        double least = INFINITY;
+        for (int i = 0; left > 2 && i < left; i++)
+            for (int j = i + 1; j < left; j++) {
+                double cost = 1.0;
+                for (int c = 0; c < 128; c++)
+                    if (einsum_has(in[i].l, in[i].n, (char)c) ||
+                        einsum_has(in[j].l, in[j].n, (char)c))
+                        cost *= size[c];
+                if (cost < least) {
+                    least = cost;
+                    a     = i;
+                    b     = j;
+                }
+            }
+        char keep[128], lone[256];
         int nkeep = 0;
         for (int c = 0; c < 128; c++) {
             bool need = einsum_has(out.l, out.n, (char)c);
-            for (int j = i + 1; j < num_tensors && !need; j++)
-                need = einsum_has(in[j].l, in[j].n, (char)c);
+            for (int j = 0; j < left && !need; j++)
+                need = j != a && j != b && einsum_has(in[j].l, in[j].n, (char)c);
             if (need)
                 keep[nkeep++] = (char)c;
         }
-        if (i == 0) {
+        if (left == 1) {
             einsum_sum_out(&in[0], keep, nkeep);
-        } else {
-            char lone[256];
-            memcpy(lone, keep, (size_t)nkeep);
-            memcpy(lone + nkeep, in[0].l, (size_t)in[0].n);
-            einsum_sum_out(&in[i], lone, nkeep + in[0].n);
-            if (!in[i].t || einsum_contract(&in[0], &in[i], keep, nkeep, size) != 0)
-                return NULL;
+            break;
         }
-        if (!in[0].t)
+        memcpy(lone, keep, (size_t)nkeep);
+        memcpy(lone + nkeep, in[b].l, (size_t)in[b].n);
+        einsum_sum_out(&in[a], lone, nkeep + in[b].n);
+        memcpy(lone + nkeep, in[a].l, (size_t)in[a].n);
+        einsum_sum_out(&in[b], lone, nkeep + in[a].n);
+        if (!in[a].t || !in[b].t || einsum_contract(&in[a], &in[b], keep, nkeep, size) != 0)
             return NULL;
+        memmove(&in[b], &in[b + 1], (size_t)(left - b - 1) * sizeof(EinsumTerm));
     }
+    if (!in[0].t)
+        return NULL;
     return einsum_layout(&in[0], out.l, shape, ndim);
 }
 
@@ -608,27 +653,34 @@ static Tensor* cml_inplace_binary(Tensor* a, Tensor* b, CMLInplaceKind k) {
             break;
         }
     } else {
-        for (size_t i = 0; i < an; i++) {
-            size_t rem = i, bi = 0;
-            for (int d = a->ndim - 1; d >= 0; d--) {
+        size_t len = (size_t)a->shape[a->ndim - 1], step = bstride[a->ndim - 1];
+        for (size_t row = 0; row * len < an; row++) {
+            size_t rem = row, bi = 0;
+            for (int d = a->ndim - 2; d >= 0; d--) {
                 bi += (rem % (size_t)a->shape[d]) * bstride[d];
                 rem /= (size_t)a->shape[d];
             }
-            float bv = bd[bi];
+            float* restrict out = ad + row * len;
+            const float* in     = bd + bi;
+#define IP_ROW(OP)                                                                                 \
+    if (step)                                                                                      \
+        for (size_t i = 0; i < len; i++)                                                           \
+            out[i] OP in[i];                                                                       \
+    else                                                                                           \
+        for (size_t i = 0; i < len; i++)                                                           \
+            out[i] OP in[0];                                                                       \
+    break;
             switch (k) {
             case CML_IP_ADD:
-                ad[i] += bv;
-                break;
+                IP_ROW(+=)
             case CML_IP_SUB:
-                ad[i] -= bv;
-                break;
+                IP_ROW(-=)
             case CML_IP_MUL:
-                ad[i] *= bv;
-                break;
+                IP_ROW(*=)
             case CML_IP_DIV:
-                ad[i] /= bv;
-                break;
+                IP_ROW(/=)
             }
+#undef IP_ROW
         }
     }
     tensor_free(btmp);

@@ -700,6 +700,16 @@ float tensor_mahalanobis_distance(Tensor* a, Tensor* b, Tensor* vi) {
     return (float)sqrt(s > 0.0 ? s : 0.0);
 }
 
+typedef struct {
+    int label, at;
+} CMLLabelAt;
+
+/** Ascending comparator over labels for qsort. */
+static int label_at_cmp(const void* x, const void* y) {
+    int a = ((const CMLLabelAt*)x)->label, b = ((const CMLLabelAt*)y)->label;
+    return (a > b) - (a < b);
+}
+
 /**
  * Mean silhouette score of a clustering: x is [samples,features], labels is [samples].
  * @param x (Tensor*)
@@ -723,51 +733,45 @@ float tensor_silhouette_score(Tensor* x, Tensor* labels) {
     }
     for (int i = 0; i < n; i++)
         lab[i] = (int)(num_at(labels, i) + 0.5f);
-    double total = 0.0;
-    int counted  = 0;
-    for (int i = 0; i < n; i++) {
-        int own = 0;
-        for (int j = 0; j < n; j++)
-            if (j != i && lab[j] == lab[i])
-                own++;
-        if (own == 0)
+    int clusters      = 0;
+    int* first        = cml_malloc((size_t)n * sizeof(int));
+    int* size         = cml_calloc((size_t)n, sizeof(int));
+    double* sum       = cml_malloc((size_t)n * sizeof(double));
+    CMLLabelAt* order = cml_malloc((size_t)n * sizeof(CMLLabelAt));
+    double total      = 0.0;
+    int counted       = 0;
+    bool ready        = first && size && sum && order;
+    for (int i = 0; ready && i < n; i++)
+        order[i] = (CMLLabelAt){lab[i], i};
+    if (ready)
+        qsort(order, (size_t)n, sizeof(CMLLabelAt), label_at_cmp);
+    for (int i = 0; ready && i < n; i++) {
+        clusters += i == 0 || order[i].label != order[i - 1].label;
+        first[order[i].at] = clusters - 1;
+        size[clusters - 1]++;
+    }
+    for (int i = 0; ready && i < n; i++) {
+        int own = first[i];
+        if (size[own] < 2)
             continue;
-        double a = 0.0, b = INFINITY;
+        memset(sum, 0, (size_t)clusters * sizeof(double));
         for (int j = 0; j < n; j++)
-            if (j != i && lab[j] == lab[i])
-                a += dist[(size_t)i * n + j];
-        a /= own;
-        for (int c = 0; c < n; c++) {
-            int cl = lab[c];
-            if (cl == lab[i])
-                continue;
-            int seen = 0;
-            for (int t = 0; t < c; t++)
-                if (lab[t] == cl) {
-                    seen = 1;
-                    break;
-                }
-            if (seen)
-                continue;
-            double sum = 0.0;
-            int cnt    = 0;
-            for (int j = 0; j < n; j++)
-                if (lab[j] == cl) {
-                    sum += dist[(size_t)i * n + j];
-                    cnt++;
-                }
-            if (cnt > 0) {
-                double mean = sum / cnt;
-                if (mean < b)
-                    b = mean;
-            }
-        }
+            if (j != i)
+                sum[first[j]] += dist[(size_t)i * n + j];
+        double a = sum[own] / (size[own] - 1), b = INFINITY;
+        for (int c = 0; c < clusters; c++)
+            if (c != own && sum[c] / size[c] < b)
+                b = sum[c] / size[c];
         double denom = a > b ? a : b;
         if (denom > 0.0) {
             total += (b - a) / denom;
             counted++;
         }
     }
+    cml_free(first);
+    cml_free(size);
+    cml_free(sum);
+    cml_free(order);
     cml_free(lab);
     cml_free(dist);
     return counted ? (float)(total / counted) : 0.0f;
@@ -1236,8 +1240,31 @@ Tensor* tensor_rolling_sum(Tensor* a, int window) {
         LOG_ERROR("tensor_rolling_sum: need a 1-D tensor and 1 <= window <= length");
         return NULL;
     }
-    Tensor* w = uop_unfold(a, window, 1);
-    return w ? uop_sum_dim(w, 1, false) : NULL;
+    int n = a->shape[0], keep = n - window + 1, blocks = (n + window - 1) / window;
+    if (window < 32 || !cml_dtype_is_float(a->dtype)) {
+        Tensor* w = uop_unfold(a, window, 1);
+        return w ? uop_sum_dim(w, 1, false) : NULL;
+    }
+    int flat = blocks * window, grid[] = {blocks, window}, tail[] = {0, flat - n};
+    Tensor* wide = uop_cast(a, DTYPE_FLOAT64);
+    Tensor* x    = flat > n ? uop_pad(wide, tail, 1, 0.0f) : wide;
+    x            = x ? uop_reshape_to(x, grid, 2) : NULL;
+    Tensor* pre  = x ? uop_cumsum(x, 1) : NULL;
+    Tensor* suf  = x ? uop_flip(uop_cumsum(uop_flip(x, 1), 1), 1) : NULL;
+    double* skip = cml_malloc((size_t)keep * sizeof(double));
+    if (!pre || !suf || !skip) {
+        cml_free(skip);
+        return NULL;
+    }
+    for (int i = 0; i < keep; i++)
+        skip[i] = i % window == 0;
+    Tensor* mask = uop_cast(num_const(skip, &keep, 1, wide), DTYPE_BOOL);
+    Tensor* zero = uop_fill_ex(&keep, 1, 0.0f, DTYPE_FLOAT64, a->device);
+    cml_free(skip);
+    pre = num_range(uop_reshape_to(pre, &flat, 1), 0, window - 1, n);
+    suf = num_range(uop_reshape_to(suf, &flat, 1), 0, 0, keep);
+    suf = uop_where(&(WhereParams){mask, zero, suf});
+    return pre && suf ? uop_cast(uop_add(pre, suf), a->dtype) : NULL;
 }
 
 /**
