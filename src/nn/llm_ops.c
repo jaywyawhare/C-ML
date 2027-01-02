@@ -14,6 +14,7 @@
 #include "alloc/cml_allocator.h"
 #include "cml.h"
 #include "ops/simd_math.h"
+#include "ops/simd_utils.h"
 #include "ops/uops_internal.h"
 #include "tensor/numeric_internal.h"
 #include "backend/threadpool.h"
@@ -79,7 +80,7 @@ void cml_softmax_row_temp(const float* in, int n, float t, float* out) {
  * @param n (int)
  * @return (float)
  */
-float cml_attn_dot(const float* a, const float* b, int n) {
+CML_SIMD_CLONES float cml_attn_dot(const float* a, const float* b, int n) {
     enum { LANES = 8 };
     float lane[LANES] = {0}, sum = 0.0f;
     int i = 0;
@@ -103,8 +104,8 @@ float cml_attn_dot(const float* a, const float* b, int n) {
  * @param out (float*)
  * @return (void)
  */
-void cml_attn_mix_rows(const float* w, const float* rows, size_t stride, int n, int dim,
-                       float* restrict out) {
+CML_SIMD_CLONES void cml_attn_mix_rows(const float* w, const float* rows, size_t stride, int n,
+                                       int dim, float* restrict out) {
     int i = 0;
     for (; i + 4 <= n; i += 4) {
         const float *a = rows + (size_t)i * stride, *b = a + stride, *c = b + stride,
@@ -518,17 +519,15 @@ static void gqa_rows_task(void* data, size_t start, size_t end) {
                 s += -j->alibi[h] * (float)(last - sk);
             scores[sk] = s;
         }
-        for (int sk = seen; sk < nk; sk++)
-            scores[sk] = -1e9f;
-        for (int sk = sink; cfg->window_size > 0 && sk < nk; sk++)
+        for (int sk = sink; cfg->window_size > 0 && sk < seen; sk++)
             if (abs(last - sk) >= cfg->window_size)
                 scores[sk] = -1e9f;
         const float* mask = j->mask ? j->mask + b * j->mask_bs + sq * j->mask_rs : NULL;
-        for (int sk = 0; mask && sk < nk; sk++)
+        for (int sk = 0; mask && sk < seen; sk++)
             if (mask[sk] == 0.0f)
                 scores[sk] = -1e9f;
-        cml_softmax_rows_inplace(scores, 1, nk);
-        cml_attn_mix_rows(scores, j->v + kv_at, stride, nk, D, j->out + q_at);
+        cml_softmax_rows_inplace(scores, 1, seen);
+        cml_attn_mix_rows(scores, j->v + kv_at, stride, seen, D, j->out + q_at);
     }
     cml_free(scores);
 }
