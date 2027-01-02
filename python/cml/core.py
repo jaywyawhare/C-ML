@@ -1770,15 +1770,23 @@ class Tensor:
                     row_size *= shape[d]
                 flat_start = idx * row_size
                 if isinstance(value, (int, float)):
-                    for j in range(row_size):
-                        lib.tensor_set_float(self._tensor, flat_start + j, float(value))
+                    status = lib.tensor_fill_range(self._tensor, flat_start, row_size, float(value))
                 elif hasattr(value, '_tensor'):
-                    lib.tensor_ensure_executed(value._tensor)
-                    for j in range(row_size):
-                        v = lib.tensor_get_float(value._tensor, j)
-                        lib.tensor_set_float(self._tensor, flat_start + j, v)
+                    if value.numel != row_size:
+                        row = shape[1:]
+                        try:
+                            fits = np.broadcast_shapes(value.shape, row) == row
+                        except ValueError:
+                            fits = False
+                        if not fits:
+                            raise ValueError(
+                                f"cannot assign shape {value.shape} to a row of shape {row}")
+                        value = value.expand(row).contiguous()
+                    status = lib.tensor_copy_range(self._tensor, flat_start, value._tensor)
                 else:
                     raise TypeError(f"Cannot set tensor elements from {type(value)}")
+                if status != 0:
+                    raise RuntimeError("Failed to assign into tensor")
         elif isinstance(idx, tuple):
             shape = self.shape
             if len(idx) != len(shape):

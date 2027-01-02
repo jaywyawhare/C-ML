@@ -417,3 +417,35 @@ def test_basic_indexing_matches_numpy(idx):
     got = cml.Tensor(a)[idx].numpy()
     assert got.shape == a[idx].shape
     np.testing.assert_array_equal(got, a[idx])
+
+
+@pytest.mark.parametrize("dtype", [cml.DTYPE_FLOAT32, cml.DTYPE_FLOAT64, cml.DTYPE_INT64])
+def test_row_assignment_matches_numpy(dtype):
+    np_dtype = cml.Tensor.zeros([1], dtype=dtype).numpy().dtype
+    a = np.arange(12).reshape(3, 4).astype(np_dtype)
+    t = cml.Tensor.from_numpy(a, dtype=dtype).transpose(0, 1)
+    want = a.T.copy()
+    t[0] = 7
+    want[0] = 7
+    t[1] = t[2]
+    want[1] = want[2]
+    t[2] = cml.Tensor.from_numpy(a[:, 1].astype(np.float32))
+    want[2] = a[:, 1]
+    t[3] = cml.Tensor.from_numpy(a[:1, 0], dtype=dtype)
+    want[3] = a[0, 0]
+    np.testing.assert_array_equal(t.numpy(), want)
+
+
+@pytest.mark.parametrize("value", [1.0, cml.Tensor.zeros([0])])
+def test_empty_row_assignment_is_a_no_op(value):
+    t = cml.Tensor.zeros([3, 0])
+    t[0] = value
+    assert t.shape == (3, 0)
+
+
+@pytest.mark.parametrize("size", [2, 5])
+def test_row_assignment_size_mismatch_raises(size):
+    t = cml.Tensor.zeros([2, 4])
+    with pytest.raises(ValueError):
+        t[0] = cml.Tensor.ones([size])
+    np.testing.assert_array_equal(t.numpy(), np.zeros((2, 4)))

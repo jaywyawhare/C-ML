@@ -317,6 +317,8 @@ size_t tensor_flat_offset(const Tensor* t, size_t idx);
 float tensor_get_float(Tensor* t, size_t idx);
 void tensor_print(Tensor* t);
 void tensor_set_float(Tensor* t, size_t idx, float value);
+int tensor_fill_range(Tensor* t, size_t first, size_t count, float value);
+int tensor_copy_range(Tensor* t, size_t first, Tensor* src);
 void* tensor_data_ptr(Tensor* t);
 size_t tensor_compute_offset(Tensor* t, int* indices);
 int tensor_ensure_executed(Tensor* t);

@@ -458,6 +458,8 @@ ffi.cdef(
     Tensor* tensor_clone(Tensor* t);
     float tensor_get_float(Tensor* t, size_t idx);
     void tensor_set_float(Tensor* t, size_t idx, float value);
+    int tensor_fill_range(Tensor* t, size_t first, size_t count, float value);
+    int tensor_copy_range(Tensor* t, size_t first, Tensor* src);
     void* tensor_data_ptr(Tensor* t);
     void threadpool_memcpy(void* dst, const void* src, size_t n);
     int tensor_ensure_executed(Tensor* t);

@@ -845,6 +845,84 @@ void tensor_set_float(Tensor* t, size_t idx, float value) {
     }
 }
 
+/** @brief Ready t for a write to [first, first + count); -1 on failure. */
+static int tensor_prepare_range(Tensor* t, size_t first, size_t count) {
+    if (!t || first > t->numel || count > t->numel - first)
+        return -1;
+    if (!t->is_executed && tensor_ensure_executed(t) != 0)
+        return -1;
+    return !count || (t->data && tensor_before_write(t) == 0) ? 0 : -1;
+}
+
+/** @brief Fill [first, first + count) with value as tensor_set_float would; -1 on failure. */
+int tensor_fill_range(Tensor* t, size_t first, size_t count, float value) {
+    if (tensor_prepare_range(t, first, count) != 0)
+        return -1;
+    if (count == 0)
+        return 0;
+
+    if (t->dtype == DTYPE_COMPLEX64 || t->dtype == DTYPE_COMPLEX128) {
+        for (size_t k = 0; k < count; k++)
+            tensor_set_float(t, first + k, value);
+        return 0;
+    }
+
+    tensor_set_float(t, first, value);
+    size_t esz = cml_dtype_size(t->dtype);
+    char* head = (char*)t->data + tensor_flat_offset(t, first) * esz;
+    if (t->is_contiguous) {
+        for (size_t done = 1; done < count; done *= 2)
+            memcpy(head + done * esz, head, (done < count - done ? done : count - done) * esz);
+    } else {
+        for (size_t k = 1; k < count; k++)
+            memcpy((char*)t->data + tensor_flat_offset(t, first + k) * esz, head, esz);
+    }
+    return 0;
+}
+
+/** @brief Copy src, cast to t's dtype, to t's logical elements from first on; -1 on failure. */
+int tensor_copy_range(Tensor* t, size_t first, Tensor* src) {
+    if (!src || (!src->is_executed && tensor_ensure_executed(src) != 0))
+        return -1;
+    size_t count = src->numel;
+    if (tensor_prepare_range(t, first, count) != 0)
+        return -1;
+    if (count == 0)
+        return 0;
+    if (!src->data)
+        return -1;
+
+    if (t->dtype != src->dtype && !(cml_dtype_direct(t->dtype) && cml_dtype_direct(src->dtype))) {
+        for (size_t k = 0; k < count; k++)
+            tensor_set_float(t, first + k, tensor_get_float(src, k));
+        return 0;
+    }
+
+    Tensor* dense = src->is_contiguous ? src : tensor_clone(src);
+    if (!dense)
+        return -1;
+    size_t esz = cml_dtype_size(t->dtype);
+    const char* from =
+        (const char*)dense->data + dense->storage_offset * cml_dtype_size(src->dtype);
+    char* converted = NULL;
+    int rc          = 0;
+    if (t->dtype != src->dtype) {
+        converted = cml_malloc(count * esz);
+        rc        = converted ? cml_cast_buffer(from, src->dtype, converted, t->dtype, count) : -1;
+        from      = converted;
+    }
+    if (rc == 0 && t->is_contiguous) {
+        memmove((char*)t->data + (t->storage_offset + first) * esz, from, count * esz);
+    } else if (rc == 0) {
+        for (size_t k = 0; k < count; k++)
+            memcpy((char*)t->data + tensor_flat_offset(t, first + k) * esz, from + k * esz, esz);
+    }
+    cml_free(converted);
+    if (dense != src)
+        tensor_free(dense);
+    return rc;
+}
+
 /**
  * Set a tensor's shape and strides from its IR node's output shape; returns -1 on failure.
  * @param t (Tensor*)
