@@ -1069,50 +1069,6 @@ static void vjp_logcumsumexp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a
         gm_accum(m, a, uop_mul(uop_exp(a), r));
 }
 
-/** d(cummax/cummin): each g_j flows to the latest i <= j where x_i set the running extremum.
- */
-static void vjp_cummax_min(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
-    (void)b;
-    CumsumParams* cp = (CumsumParams*)nd->params;
-    int nd_          = a->ndim;
-    int dim          = cp ? cp->dim : 0;
-    if (dim < 0)
-        dim += nd_;
-    if (dim < 0 || dim >= nd_ || nd_ + 1 > 16)
-        return;
-    int perm[16], inv[16], k = 0;
-    for (int d = 0; d < nd_; d++)
-        if (d != dim)
-            perm[k++] = d;
-    perm[nd_ - 1] = dim;
-    for (int d = 0; d < nd_; d++)
-        inv[perm[d]] = d;
-    Tensor* mask = ad_permute(uop_cmpeq(a, nd->output), perm, nd_);
-    Tensor* gp   = ad_permute(g, perm, nd_);
-    Tensor* seg  = mask ? uop_cumsum(mask, nd_ - 1) : NULL;
-    if (!mask || !gp || !seg)
-        return;
-    int n = mask->shape[nd_ - 1];
-    int col[16], row[16], sq[16];
-    for (int d = 0; d < nd_ - 1; d++)
-        col[d] = row[d] = sq[d] = mask->shape[d];
-    col[nd_ - 1] = n;
-    col[nd_]     = 1;
-    row[nd_ - 1] = 1;
-    row[nd_]     = n;
-    sq[nd_ - 1]  = n;
-    sq[nd_]      = n;
-    Tensor* si   = ad_expand(ad_reshape(seg, col, nd_ + 1), sq, nd_ + 1);
-    Tensor* sj   = ad_expand(ad_reshape(seg, row, nd_ + 1), sq, nd_ + 1);
-    Tensor* gj   = ad_expand(ad_reshape(gp, row, nd_ + 1), sq, nd_ + 1);
-    if (!si || !sj || !gj)
-        return;
-    int last[1] = {nd_};
-    Tensor* s   = ad_sum(uop_mul(uop_cmpeq(si, sj), gj), last, 1, false);
-    if (s)
-        gm_accum(m, a, ad_permute(uop_mul(mask, s), inv, nd_));
-}
-
 /**
  * Sum the @p reps copies of each element along one axis, tiled as whole blocks or interleaved.
  * @param g (Tensor*) tensor whose axis `dim` has extent reps * n
@@ -1625,6 +1581,24 @@ static void vjp_scatter(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Ten
             gm_accum(m, a, uop_scatter(g, dim, idx, ad_k(src, 0.0f)));
         }
     }
+}
+
+/** d(cummax/cummin): each g_j flows to the latest i <= j where x_i set the running extremum.
+ */
+static void vjp_cummax_min(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    CumsumParams* cp = (CumsumParams*)nd->params;
+    int dim          = cp ? cp->dim : 0;
+    if (dim < 0)
+        dim += a->ndim;
+    if (dim < 0 || dim >= a->ndim)
+        return;
+    Tensor* mask = uop_cmpeq(a, nd->output);
+    Tensor* seg  = mask ? uop_cumsum(mask, dim) : NULL;
+    Tensor* sums = seg ? uop_scatter_add(seg, g, dim, a->shape[dim] + 1) : NULL;
+    Tensor* s    = sums ? ad_take_along(sums, seg, dim) : NULL;
+    if (s)
+        gm_accum(m, a, uop_mul(mask, s));
 }
 
 /** d(sort): route each gradient back through the recomputed permutation. */

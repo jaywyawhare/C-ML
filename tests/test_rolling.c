@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include "cml.h"
 #include "tensor/tensor.h"
+#include "ops/uops.h"
 #include "test_harness.h"
 
 static int test_rolling(void) {
@@ -43,12 +44,34 @@ static int test_cum(void) {
     return ok;
 }
 
+static int test_cum_backward_long(void) {
+    int n     = 1 << 16;
+    int sh[1] = {n};
+    int ok    = 1;
+    for (int is_min = 0; is_min < 2 && ok; is_min++) {
+        cml_reset_ir_context();
+        Tensor* x                       = tensor_zeros(sh, 1, &cpu_f32);
+        ((float*)tensor_data_ptr(x))[0] = 1.0f;
+        x->requires_grad                = true;
+        ReduceParams rp                 = {0};
+        tensor_backward(uop_sum(is_min ? uop_cummin(x, 0) : uop_cummax(x, 0), &rp), NULL, false,
+                        false);
+        tensor_ensure_executed(x->grad);
+        const float* g = (const float*)tensor_data_ptr(x->grad);
+        for (int i = 0; i < n && ok; i++)
+            ok = g[i] == (is_min ? 1.0f : (i == 0 ? (float)n : 0.0f));
+    }
+    cml_reset_ir_context();
+    return ok;
+}
+
 int main(void) {
     cml_init();
     printf("=== rolling & cumulative ops ===\n");
     TEST(rolling);
     TEST(ewma);
     TEST(cum);
+    TEST(cum_backward_long);
     cml_cleanup();
     return TEST_SUMMARY();
 }
