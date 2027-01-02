@@ -1236,8 +1236,31 @@ Tensor* tensor_rolling_sum(Tensor* a, int window) {
         LOG_ERROR("tensor_rolling_sum: need a 1-D tensor and 1 <= window <= length");
         return NULL;
     }
-    Tensor* w = uop_unfold(a, window, 1);
-    return w ? uop_sum_dim(w, 1, false) : NULL;
+    int n = a->shape[0], keep = n - window + 1, blocks = (n + window - 1) / window;
+    if (window < 32 || !cml_dtype_is_float(a->dtype)) {
+        Tensor* w = uop_unfold(a, window, 1);
+        return w ? uop_sum_dim(w, 1, false) : NULL;
+    }
+    int flat = blocks * window, grid[] = {blocks, window}, tail[] = {0, flat - n};
+    Tensor* wide = uop_cast(a, DTYPE_FLOAT64);
+    Tensor* x    = flat > n ? uop_pad(wide, tail, 1, 0.0f) : wide;
+    x            = x ? uop_reshape_to(x, grid, 2) : NULL;
+    Tensor* pre  = x ? uop_cumsum(x, 1) : NULL;
+    Tensor* suf  = x ? uop_flip(uop_cumsum(uop_flip(x, 1), 1), 1) : NULL;
+    double* skip = cml_malloc((size_t)keep * sizeof(double));
+    if (!pre || !suf || !skip) {
+        cml_free(skip);
+        return NULL;
+    }
+    for (int i = 0; i < keep; i++)
+        skip[i] = i % window == 0;
+    Tensor* mask = uop_cast(num_const(skip, &keep, 1, wide), DTYPE_BOOL);
+    Tensor* zero = uop_fill_ex(&keep, 1, 0.0f, DTYPE_FLOAT64, a->device);
+    cml_free(skip);
+    pre = num_range(uop_reshape_to(pre, &flat, 1), 0, window - 1, n);
+    suf = num_range(uop_reshape_to(suf, &flat, 1), 0, 0, keep);
+    suf = uop_where(&(WhereParams){mask, zero, suf});
+    return pre && suf ? uop_cast(uop_add(pre, suf), a->dtype) : NULL;
 }
 
 /**
