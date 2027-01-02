@@ -537,6 +537,61 @@ static int test_backward_prunes_no_grad_branch(void) {
     return ok;
 }
 
+static int test_overlapping_maxpool_grad(void) {
+    cml_reset_ir_context();
+    int sh[4] = {1, 1, 7, 9};
+    Tensor* x = tensor_zeros(sh, 4, &cpu_f32);
+    float* xv = (float*)tensor_data_ptr(x);
+    for (int i = 0; i < 63; i++)
+        xv[i] = (float)((i * 37) % 63);
+    x->requires_grad = true;
+
+    Pool2DParams p  = {.kernel_size = {3, 5}, .stride = {1, 2}, .padding = {1, 2}};
+    ReduceParams rp = {0};
+    tensor_backward(uop_sum(uop_maxpool2d(x, &p), &rp), NULL, false, false);
+    tensor_ensure_executed(x->grad);
+
+    float want[63] = {0};
+    for (int oh = 0; oh < 7; oh++)
+        for (int ow = 0; ow < 5; ow++) {
+            int best = -1;
+            for (int i = oh - 1; i <= oh + 1; i++)
+                for (int j = ow * 2 - 2; j <= ow * 2 + 2; j++)
+                    if (i >= 0 && i < 7 && j >= 0 && j < 9 &&
+                        (best < 0 || xv[i * 9 + j] > xv[best]))
+                        best = i * 9 + j;
+            want[best] += 1.0f;
+        }
+    int ok = tensor_matches(x->grad, want, 63, 1e-6f);
+    cml_reset_ir_context();
+    return ok;
+}
+
+static int test_maxpool_nan_outside_windows(void) {
+    cml_reset_ir_context();
+    int sh[4] = {1, 1, 3, 6};
+    Tensor* x = tensor_zeros(sh, 4, &cpu_f32);
+    float* xv = (float*)tensor_data_ptr(x);
+    for (int i = 0; i < 18; i++)
+        xv[i] = i % 6 == 5 ? NAN : (float)i;
+    x->requires_grad = true;
+
+    Pool2DParams p[2] = {{.kernel_size = {3, 3}, .stride = {1, 2}},
+                         {.kernel_size = {3, 1}, .stride = {1, 3}}};
+    float want[2][18] = {{[14] = 1.0f, [16] = 1.0f}, {[12] = 1.0f, [15] = 1.0f}};
+    ReduceParams rp   = {0};
+    int ok            = 1;
+    for (int k = 0; k < 2 && ok; k++) {
+        if (x->grad)
+            tensor_zero_grad(x);
+        tensor_backward(uop_sum(uop_maxpool2d(x, &p[k]), &rp), NULL, false, false);
+        tensor_ensure_executed(x->grad);
+        ok = tensor_matches(x->grad, want[k], 18, 1e-6f);
+    }
+    cml_reset_ir_context();
+    return ok;
+}
+
 int main(void) {
     cml_init();
     printf("=== per-op autodiff ===\n");
@@ -598,6 +653,8 @@ int main(void) {
     TEST(topk_values_and_indices);
     TEST(gather_grad_dtype_and_value);
     TEST(masked_select_grad);
+    TEST(overlapping_maxpool_grad);
+    TEST(maxpool_nan_outside_windows);
     TEST(backward_prunes_no_grad_branch);
 
     cml_cleanup();

@@ -1671,7 +1671,7 @@ static int decompose_pool2d(CMLGraph_t ir, struct IRNode* node) {
         cur = chain_reduce_axis(&c, rtype, cur, 3);
         cur = chain_to_shape(&c, UOP_RESHAPE, cur, (int[]){n, ch, h / kh, w / kw, kw}, 5);
         cur = chain_reduce_axis(&c, rtype, cur, 4);
-    } else {
+    } else if (sw > kw) {
         cur = chain_unfold_last(&c, cur, kw, sw);
         cur = chain_permute(&c, cur, (int[]){0, 1, 3, 4, 2});
         cur = chain_unfold_last(&c, cur, kh, sh);
@@ -1679,6 +1679,18 @@ static int decompose_pool2d(CMLGraph_t ir, struct IRNode* node) {
         cur = chain_permute(&c, cur, (int[]){0, 1, 2, 4, 3});
         cur = chain_reduce_axis(&c, rtype, cur, 4);
         cur = chain_permute(&c, cur, (int[]){0, 1, 3, 2});
+    } else {
+        int used = (w - kw) / sw * sw + kw;
+        if (used < w) {
+            cur = chain_unfold_last(&c, cur, used, used);
+            cur = chain_to_shape(&c, UOP_RESHAPE, cur, (int[]){n, ch, h, used}, 4);
+        }
+        cur = chain_permute(&c, cur, (int[]){0, 1, 3, 2});
+        cur = chain_unfold_last(&c, cur, kh, sh);
+        cur = chain_reduce_axis(&c, rtype, cur, 4);
+        cur = chain_permute(&c, cur, (int[]){0, 1, 3, 2});
+        cur = chain_unfold_last(&c, cur, kw, sw);
+        cur = chain_reduce_axis(&c, rtype, cur, 4);
     }
 
     if (!is_max && !c.failed) {
