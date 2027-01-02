@@ -483,3 +483,9 @@ def test_negative_dim_is_an_axis_not_all(name):
     np.testing.assert_allclose(getattr(t, name)().numpy().reshape(()), ref(x))
     with pytest.raises(IndexError):
         getattr(t, name)(2)
+
+
+def test_log_softmax_keeps_finite_values_far_from_the_max():
+    x = np.array([[0.0, 200.0, -200.0]], dtype=np.float32)
+    out = cml.Tensor.from_numpy(x).log_softmax(-1).numpy()
+    np.testing.assert_allclose(out, [[-200.0, 0.0, -400.0]], atol=1e-4)

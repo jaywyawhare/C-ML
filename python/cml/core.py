@@ -713,7 +713,7 @@ class Tensor:
 
     def log_softmax(self, dim: int = 1) -> "Tensor":
         """Log of the softmax along `dim` (log(softmax(x)))."""
-        return self.softmax(dim).log()
+        return self - self.logsumexp(dim, keepdim=True)
 
     def norm(self, p: int = 2, dim=None) -> "Tensor":
         """L2 (Frobenius) norm over all elements, or along `dim` if given."""
