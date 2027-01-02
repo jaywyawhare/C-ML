@@ -811,6 +811,44 @@ Tensor* cml_geometric_entropy(Tensor* probs) {
     return cml_div(bern, probs);
 }
 
+/** Uniform double in (0, 1) from two float draws. */
+static double unit_open(CMLRNGState* rng) {
+    float u[2];
+    cml_rng_uniform(rng, u, 2);
+    double v = u[0] + (double)u[1] * 0x1p-24;
+    return v > 0.0 ? v : 0x1p-60;
+}
+
+/** Binomial(n, p) draw for p <= 0.5: geometric gaps for a small mean, else Hormann's BTRS. */
+static double sample_binomial_scalar(CMLRNGState* rng, int n, double p) {
+    if (p <= 0.0)
+        return 0.0;
+    if (n * p < 10.0) {
+        double at = 0.0, step = log1p(-p);
+        int hits = 0;
+        for (;; hits++) {
+            at += floor(log(unit_open(rng)) / step) + 1.0;
+            if (at > n)
+                return hits;
+        }
+    }
+    double sd = sqrt(n * p * (1.0 - p)), b = 1.15 + 2.53 * sd;
+    double a = -0.0873 + 0.0248 * b + 0.01 * p, c = n * p + 0.5, vr = 0.92 - 4.2 / b;
+    double alpha = (2.83 + 5.1 / b) * sd, odds = p / (1.0 - p), m = floor((n + 1) * p);
+    for (;;) {
+        double u = unit_open(rng) - 0.5, v = unit_open(rng), us = 0.5 - fabs(u);
+        double k = floor((2.0 * a / us + b) * u + c);
+        if (us >= 0.07 && v <= vr)
+            return k;
+        if (k < 0.0 || k > n)
+            continue;
+        v = log(v * alpha / (a / (us * us) + b));
+        if (v <= lgamma(m + 1.0) + lgamma(n - m + 1.0) - lgamma(k + 1.0) - lgamma(n - k + 1.0) +
+                     (k - m) * log(odds))
+            return k;
+    }
+}
+
 /**
  * Binomial(total_count, probs) variate: sum of total_count Bernoulli draws.
  * @param total_count (int)
@@ -833,6 +871,12 @@ Tensor* cml_binomial_sample(int total_count, Tensor* probs) {
             CML_ERR_NULL("binomial probabilities must lie in [0, 1]");
         }
     for (size_t i = 0; i < n; i++) {
+        if (total_count >= 32) {
+            bool low = p[i] <= 0.5f;
+            double c = sample_binomial_scalar(rng, total_count, low ? p[i] : 1.0 - p[i]);
+            od[i]    = (float)(low ? c : total_count - c);
+            continue;
+        }
         int c = 0;
         for (int t = 0; t < total_count; t++) {
             float u;
