@@ -129,6 +129,8 @@ static void load_cblas_functions(CMLBlasContext* ctx) {
     ctx->cblas_dgemm = LIB_SYM(ctx->lib_handle, "cblas_dgemm");
     ctx->cblas_cgemm = LIB_SYM(ctx->lib_handle, "cblas_cgemm");
     ctx->cblas_zgemm = LIB_SYM(ctx->lib_handle, "cblas_zgemm");
+    ctx->cblas_dtrsm = LIB_SYM(ctx->lib_handle, "cblas_dtrsm");
+    ctx->dgetrf_     = LIB_SYM(ctx->lib_handle, "dgetrf_");
 
     if (!ctx->cblas_sgemm)
         ctx->sgemm_ = LIB_SYM(ctx->lib_handle, "sgemm_");
@@ -736,6 +738,31 @@ int cml_blas_dgemm_ex(CMLBlasContext* ctx, const double* A, const double* B, dou
     ctx->cblas_dgemm(CML_BLAS_ROW_MAJOR, transA ? CML_BLAS_TRANS : CML_BLAS_NO_TRANS,
                      transB ? CML_BLAS_TRANS : CML_BLAS_NO_TRANS, M, N, K, alpha, A, transA ? M : K,
                      B, transB ? K : N, beta, C, N);
+    product_end();
+    return 0;
+}
+
+/** LU-factor a column-major n-by-n matrix in place; LAPACK info, or -1 without LAPACK. */
+int cml_blas_dgetrf(double* a, int n, int* ipiv) {
+    CMLBlasContext* ctx = cml_blas_get_context();
+    if (!ctx || !ctx->dgetrf_)
+        return -1;
+    int info = 0;
+    product_begin(ctx, (long long)n * n * n);
+    ctx->dgetrf_(&n, &n, a, &n, ipiv, &info);
+    product_end();
+    return info;
+}
+
+/** Row-major triangular solve of [n, n] A against [n, k] B in place; -1 without BLAS. */
+int cml_blas_dtrsm(const double* a, double* b, int n, int k, bool upper, bool unit) {
+    CMLBlasContext* ctx = cml_blas_get_context();
+    if (!ctx || !ctx->cblas_dtrsm)
+        return -1;
+    product_begin(ctx, (long long)n * n * k);
+    ctx->cblas_dtrsm(CML_BLAS_ROW_MAJOR, CML_BLAS_LEFT, upper ? CML_BLAS_UPPER : CML_BLAS_LOWER,
+                     CML_BLAS_NO_TRANS, unit ? CML_BLAS_UNIT : CML_BLAS_NON_UNIT, n, k, 1.0, a, n,
+                     b, k);
     product_end();
     return 0;
 }

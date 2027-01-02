@@ -1,4 +1,5 @@
 #include "alloc/cml_allocator.h"
+#include "backend/blas.h"
 #include "core/logging.h"
 #include "ops/uops.h"
 #include "ops/uops_internal.h"
@@ -9,6 +10,26 @@
 #include <limits.h>
 #include <math.h>
 #include <string.h>
+
+#define LAPACK_MIN_ORDER 64
+
+/** True when all n entries of x are finite. */
+static bool all_finite(const double* x, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (!isfinite(x[i]))
+            return false;
+    return true;
+}
+
+/** Transpose an n-by-n buffer in place. */
+static void transpose_square(double* a, int n) {
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < i; j++) {
+            double t             = a[(size_t)i * n + j];
+            a[(size_t)i * n + j] = a[(size_t)j * n + i];
+            a[(size_t)j * n + i] = t;
+        }
+}
 
 /**
  * True when t is an n-by-n matrix, logging on behalf of op otherwise.
@@ -99,6 +120,43 @@ static void sub_scaled(double* restrict y, const double* restrict x, double f, i
         y[i] -= f * x[i];
 }
 
+/** lu_decompose through LAPACK dgetrf; returns 1, leaving a untouched, if LAPACK cannot decide. */
+static int lu_lapack(double* a, int n, int* piv, double* sign) {
+    if (n < LAPACK_MIN_ORDER || !all_finite(a, (size_t)n * n))
+        return 1;
+    size_t bytes = (size_t)n * n * sizeof(double);
+    int* swaps   = cml_malloc((size_t)n * sizeof(int));
+    double* kept = cml_malloc(bytes);
+    bool ok      = swaps && kept;
+    if (ok) {
+        memcpy(kept, a, bytes);
+        transpose_square(a, n);
+        ok = cml_blas_dgetrf(a, n, swaps) == 0;
+        transpose_square(a, n);
+        double top = 0.0, low = INFINITY;
+        for (int i = 0; ok && i < n; i++) {
+            low = fmin(low, fabs(a[(size_t)i * n + i]));
+            for (int j = i; j < n; j++)
+                top = fmax(top, fabs(a[(size_t)i * n + j]));
+        }
+        ok = ok && low > top * n * DBL_EPSILON;
+        if (!ok)
+            memcpy(a, kept, bytes);
+    }
+    for (int i = 0; ok && i < n; i++) {
+        int p = swaps[i] - 1;
+        if (p != i) {
+            int t  = piv[i];
+            piv[i] = piv[p];
+            piv[p] = t;
+            *sign  = -*sign;
+        }
+    }
+    cml_free(swaps);
+    cml_free(kept);
+    return ok ? 0 : 1;
+}
+
 /**
  * Factor a in place into L and U with partial pivoting; returns -1 if it is singular.
  * @param a (double*)
@@ -111,6 +169,9 @@ static int lu_decompose(double* a, int n, int* piv, double* sign) {
     *sign = 1.0;
     for (int i = 0; i < n; i++)
         piv[i] = i;
+    int done = lu_lapack(a, n, piv, sign);
+    if (done <= 0)
+        return done;
     for (int col = 0; col < n; col++) {
         int p = col;
         for (int r = col + 1; r < n; r++)
@@ -149,12 +210,14 @@ static int lu_decompose(double* a, int n, int* piv, double* sign) {
  */
 static bool lu_solve(const double* lu, int n, const int* piv, double* b, int k) {
     double* x = cml_malloc(((size_t)n * k + 1) * sizeof(double));
-    for (int i = 0; x && i < n; i++) {
+    for (int i = 0; x && i < n; i++)
         memcpy(x + (size_t)i * k, b + (size_t)piv[i] * k, (size_t)k * sizeof(double));
+    bool blas = x && n >= LAPACK_MIN_ORDER && cml_blas_dtrsm(lu, x, n, k, false, true) == 0 &&
+                cml_blas_dtrsm(lu, x, n, k, true, false) == 0;
+    for (int i = 1; x && !blas && i < n; i++)
         for (int j = 0; j < i; j++)
             sub_scaled(x + (size_t)i * k, x + (size_t)j * k, lu[(size_t)i * n + j], k);
-    }
-    for (int i = n - 1; x && i >= 0; i--) {
+    for (int i = n - 1; x && !blas && i >= 0; i--) {
         for (int j = i + 1; j < n; j++)
             sub_scaled(x + (size_t)i * k, x + (size_t)j * k, lu[(size_t)i * n + j], k);
         for (int c = 0; c < k; c++)

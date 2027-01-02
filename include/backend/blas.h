@@ -11,6 +11,9 @@ extern "C" {
 
 typedef enum CMLBlasOrder { CML_BLAS_ROW_MAJOR = 101 } CMLBlasOrder;
 typedef enum CMLBlasTranspose { CML_BLAS_NO_TRANS = 111, CML_BLAS_TRANS = 112 } CMLBlasTranspose;
+typedef enum CMLBlasUplo { CML_BLAS_UPPER = 121, CML_BLAS_LOWER = 122 } CMLBlasUplo;
+typedef enum CMLBlasDiag { CML_BLAS_NON_UNIT = 131, CML_BLAS_UNIT = 132 } CMLBlasDiag;
+typedef enum CMLBlasSide { CML_BLAS_LEFT = 141 } CMLBlasSide;
 
 typedef struct CMLBlasContext {
     void* lib_handle;
@@ -39,6 +42,9 @@ typedef struct CMLBlasContext {
     void (*sgemm_)(const char* TransA, const char* TransB, const int* M, const int* N, const int* K,
                    const float* alpha, const float* A, const int* lda, const float* B,
                    const int* ldb, const float* beta, float* C, const int* ldc);
+    void (*cblas_dtrsm)(int Order, int Side, int Uplo, int TransA, int Diag, int M, int N,
+                        double alpha, const double* A, int lda, double* B, int ldb);
+    void (*dgetrf_)(const int* m, const int* n, double* a, const int* lda, int* ipiv, int* info);
 
     void (*ilp64_sgemm)(int64_t Order, int64_t TransA, int64_t TransB, int64_t M, int64_t N,
                         int64_t K, float alpha, const float* A, int64_t lda, const float* B,
@@ -227,6 +233,12 @@ float cml_blas_sdot(CMLBlasContext* ctx, const float* x, const float* y, int n);
  * @return (float)
  */
 float cml_blas_snrm2(CMLBlasContext* ctx, const float* x, int n);
+
+/** LU-factor a column-major n-by-n matrix in place; LAPACK info, or -1 without LAPACK. */
+int cml_blas_dgetrf(double* a, int n, int* ipiv);
+
+/** Row-major triangular solve of [n, n] A against [n, k] B in place; -1 without BLAS. */
+int cml_blas_dtrsm(const double* a, double* b, int n, int k, bool upper, bool unit);
 
 const char* cml_blas_get_library_name(CMLBlasContext* ctx);
 
